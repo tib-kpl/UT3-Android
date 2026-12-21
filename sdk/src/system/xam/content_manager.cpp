@@ -557,7 +557,9 @@ X_RESULT ContentManager::UnmountAndDeleteContent(uint64_t xuid,
 
 std::filesystem::path ContentManager::ResolveGameUserContentPath() {
   auto title_id = fmt::format("{:08X}", kernel_state_->title_id());
-  auto user_name = rex::to_path(kernel_state_->user_profile()->name());
+  // The folder keeps one fixed name: the player's name can be changed in the settings, and
+  // the saves have to stay with the profile.
+  auto user_name = rex::to_path(std::string("User"));
 
   // Per-game per-profile data location:
   // content_root/title_id/profile/user_name

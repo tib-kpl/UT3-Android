@@ -1,7 +1,11 @@
 package com.devz.ut3;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ContextWrapper;
+import android.text.InputFilter;
+import android.view.WindowManager;
+import android.widget.EditText;
 
 import java.io.File;
 import java.util.Locale;
@@ -23,11 +27,18 @@ final class Ut3SettingsPanel extends ContextWrapper {
     }
 
     private static final String[] TOUCH = {"auto", "on", "off"};
+    // Guest video mode: the game renders at this size and the phone scales it up.
+    private static final String[] RESOLUTIONS = {"", "1024x576", "960x540", "854x480"};
+    // anisotropic_override: 0 off, 2 = 2x, 3 = 4x (default).
+    private static final int[] ANISOTROPIC = {0, 2, 3};
 
+    private final Activity activity;
     private final boolean french;
     private final Host host;
     private final GameSettingsMenu menu;
     private int fps;
+    private int resolution;
+    private int anisotropic;
     private int touch;
     private String driverMessage;
     private boolean needsRestart;
@@ -42,9 +53,27 @@ final class Ut3SettingsPanel extends ContextWrapper {
 
     private Ut3SettingsPanel(Activity activity, Host host, Runnable closed) {
         super(activity);
+        this.activity = activity;
         this.host = host;
         french = Locale.getDefault().getLanguage().equals("fr");
         fps = "30".equals(Ut3Config.get(this, "framerate_limit", "60")) ? 1 : 0;
+        String saved = Ut3Config.get(this, "resolution", "");
+        for (int i = 0; i < RESOLUTIONS.length; i++) {
+            if (RESOLUTIONS[i].equals(saved)) {
+                resolution = i;
+            }
+        }
+        anisotropic = 2;
+        int aniso = 3;
+        try {
+            aniso = Integer.parseInt(Ut3Config.get(this, "anisotropic_override", "3").trim());
+        } catch (NumberFormatException ignored) {
+        }
+        for (int i = 0; i < ANISOTROPIC.length; i++) {
+            if (ANISOTROPIC[i] == aniso) {
+                anisotropic = i;
+            }
+        }
         String mode = Ut3Config.get(this, "touch_controls", "auto");
         touch = Math.max(0, java.util.Arrays.asList(TOUCH).indexOf(mode));
         menu = new GameSettingsMenu(activity, true, 0, french);
@@ -55,6 +84,7 @@ final class Ut3SettingsPanel extends ContextWrapper {
         });
         menu.page(text("Affichage", "Display"), this::display);
         menu.page(text("Commandes", "Controls"), this::controls);
+        menu.page(text("Profil", "Profile"), this::profile);
         menu.page(text("Pilote Vulkan", "Vulkan driver"), this::driver);
         menu.page(text("Fichiers du jeu", "Game data"), this::data);
         menu.show("UNREAL TOURNAMENT 3", text("REGLAGES ANDROID  /  UT3", "ANDROID SETTINGS  /  UT3"), -1);
@@ -79,6 +109,21 @@ final class Ut3SettingsPanel extends ContextWrapper {
                 });
         menu.note(text("Un 30 images/s stable est souvent plus agreable qu'un 60 qui n'est pas tenu. Prend effet apres relance du jeu.",
                 "A steady 30 FPS often feels better than a 60 that is not held. Applies after the game restarts."));
+        menu.section(text("Qualite", "Quality"));
+        menu.choice(text("Resolution du jeu", "Game resolution"),
+                new String[]{"720p", "576p", "540p", "480p"}, resolution, 0, index -> {
+                    resolution = index;
+                    Ut3Config.set(this, "resolution", "\"" + RESOLUTIONS[index] + "\"");
+                    needsRestart = true;
+                });
+        menu.choice(text("Filtrage anisotrope", "Anisotropic filtering"),
+                new String[]{text("Desactive", "Off"), "2x", "4x"}, anisotropic, 2, index -> {
+                    anisotropic = index;
+                    Ut3Config.set(this, "anisotropic_override", String.valueOf(ANISOTROPIC[index]));
+                    needsRestart = true;
+                });
+        menu.note(text("Si le jeu saccade : essayez 576p ou 540p (le jeu est dessine plus petit puis agrandi) et le filtrage desactive. Prend effet apres relance.",
+                "If the game stutters: try 576p or 540p (the game is drawn smaller, then scaled up) and filtering off. Applies after a restart."));
         restartButton();
     }
 
@@ -94,6 +139,46 @@ final class Ut3SettingsPanel extends ContextWrapper {
         menu.note(text("Select + Start ouvre ce menu a la manette ; le rouage n'apparait qu'en mode tactile sans manette. Prend effet apres relance.",
                 "Select + Start opens this menu with a controller; the gear icon only shows in touch mode without a controller. Applies after a restart."));
         restartButton();
+    }
+
+    private void profile() {
+        menu.section(text("Joueur", "Player"));
+        String name = Ut3Config.get(this, "user_name", "User");
+        menu.button(text("Pseudo : ", "Name: ") + name, this::askName);
+        menu.note(text("Le pseudo du joueur dans le jeu (15 caracteres : lettres, chiffres, espace, _ - .). Les sauvegardes sont conservees. Prend effet apres relance.",
+                "The player's name in the game (15 characters: letters, digits, space, _ - .). Saves are kept. Applies after a restart."));
+        restartButton();
+    }
+
+    private void askName() {
+        EditText input = new EditText(activity);
+        input.setSingleLine(true);
+        input.setText(Ut3Config.get(this, "user_name", "User"));
+        input.setSelection(input.getText().length());
+        input.setFilters(new InputFilter[]{
+                new InputFilter.LengthFilter(15),
+                (source, start, end, dest, dstart, dend) -> {
+                    StringBuilder kept = new StringBuilder();
+                    for (int i = start; i < end; i++) {
+                        char c = source.charAt(i);
+                        if (Character.isLetterOrDigit(c) && c < 128 || c == ' ' || c == '_' || c == '-' || c == '.') {
+                            kept.append(c);
+                        }
+                    }
+                    return kept.length() == end - start ? null : kept.toString();
+                }});
+        AlertDialog dialog = new AlertDialog.Builder(activity, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                .setTitle(text("Pseudo du joueur", "Player name"))
+                .setView(input)
+                .setNegativeButton(text("Annuler", "Cancel"), null)
+                .setPositiveButton("OK", (d, which) -> {
+                    String value = input.getText().toString().trim();
+                    Ut3Config.set(this, "user_name", "\"" + (value.isEmpty() ? "User" : value) + "\"");
+                    needsRestart = true;
+                    menu.refresh();
+                }).create();
+        dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        dialog.show();
     }
 
     private void driver() {

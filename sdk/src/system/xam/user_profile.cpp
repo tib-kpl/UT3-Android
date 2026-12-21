@@ -13,20 +13,47 @@
 
 #include <fmt/format.h>
 
+#include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xam/user_profile.h>
 
+REXCVAR_DEFINE_STRING(user_name, "User", "Kernel",
+                      "Gamertag of the local profile (up to 15 letters, digits, spaces, _ - .)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 namespace rex {
 namespace system {
 namespace xam {
+
+namespace {
+// What the game sees as the player's name: the user_name setting, limited to what a
+// gamertag can hold. An unusable value falls back to "User".
+std::string ConfiguredName() {
+  std::string name;
+  for (char c : REXCVAR_GET(user_name)) {
+    bool allowed = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                   c == ' ' || c == '_' || c == '-' || c == '.';
+    if (allowed && name.size() < 15) {
+      name.push_back(c);
+    }
+  }
+  while (!name.empty() && name.back() == ' ') {
+    name.pop_back();
+  }
+  while (!name.empty() && name.front() == ' ') {
+    name.erase(name.begin());
+  }
+  return name.empty() ? "User" : name;
+}
+}  // namespace
 
 UserProfile::UserProfile() {
   // 58410A1F checks the user XUID against a mask of 0x00C0000000000000 (3<<54),
   // if non-zero, it prevents the user from playing the game.
   // "You do not have permissions to perform this operation."
   xuid_ = 0xB13EBABEBABEBABE;
-  name_ = "User";
+  name_ = ConfiguredName();
 
   // XPROFILE_GAMER_YAXIS_INVERSION
   AddSetting(std::make_unique<Int32Setting>(0x10040002, 0));
