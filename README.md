@@ -155,6 +155,45 @@ The code generator needs help in a few places, all in `config/`:
   the analyzer ran on into the next funclet).
 - `leaf_functions.toml`: 117 leaf functions only reached through pointers.
 
+## Android (experimental)
+
+The same recompiled game also builds as an Android APK (arm64-v8a, Android 9 or later, Vulkan 1.1).
+The code is shared with the iOS port; what differs is the app around it: an SDL3 activity, a launcher
+screen that takes the disc image, an on-screen gamepad drawn with ImGui (`sdk/src/input/touch/
+touch_controls_android.cpp`) and the Android parts of the SDK. **This build has been compiled and
+packaged, but not run on a device yet**: expect problems that only a phone shows.
+
+### Playing
+
+1. Install `UT3.apk` (sideload it; it is signed with a debug key).
+2. Open the app and choose your disc image (ISO/XISO of the Xbox 360 game):
+   - *copy into the app* puts it in `Android/data/com.devz.ut3/files/game.iso` (about 7.5 GB free needed);
+   - *play from where it is* keeps the file where it is and reads it through Android's document
+     picker (experimental).
+   You can also put `game.iso`, or the extracted disc in a `game` folder, in
+   `Android/data/com.devz.ut3/files/` yourself (USB or `adb push`).
+3. Tap *Play*. The on-screen gamepad shows while no controller is connected; a Bluetooth or USB
+   controller works too. Settings are in `ut3.toml` next to the game; the log is in logcat
+   (`adb logcat -s ut3`) and `userdata/`.
+
+### Building
+
+The native half builds on Linux or WSL2, the APK on any machine with the Android SDK (build-tools,
+platform 34) and a JDK:
+
+```bash
+# Linux / WSL2, in a Linux checkout, with ../game_xex/default.xex in place
+export ANDROID_NDK_HOME=$HOME/android-ndk-r27c
+bash android/build_wsl.sh          # codegen, SDK, game; libraries end up in ~/work/apklibs
+```
+
+```powershell
+python android/build_apk.py --libs <that libs folder> --output out/UT3.apk
+```
+
+`default.xex` can be taken out of the disc image with any XISO tool. The generated code is about
+185 MB and 6.8 million lines; it is never committed.
+
 ## Legal
 
 *Unreal Tournament 3* © Epic Games, Inc. Xbox 360 is a trademark of Microsoft. This project is

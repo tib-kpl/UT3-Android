@@ -1,6 +1,6 @@
-# Unreal Tournament 3 - ReXGlue Recompiled Project, iOS build.
+# Unreal Tournament 3 - ReXGlue Recompiled Project, iOS and Android builds.
 #
-# The runtime is the iOS port of the ReXGlue SDK, found through rexglue_DIR
+# The runtime is the iOS / Android port of the ReXGlue SDK, found through rexglue_DIR
 # (see CMakePresets.json). SDK boilerplate lives in generated/rexglue.cmake.
 
 cmake_minimum_required(VERSION 3.25)
@@ -15,7 +15,17 @@ add_compile_options("-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=ut3")
 
 include(generated/rexglue.cmake)
 
-add_executable(ut3 src/main.cpp src/game_check.cpp)
+if(ANDROID)
+    # SDL's activity loads the app as a shared library (libmain.so) and calls
+    # its SDL_main; the recompiled objects must be position independent.
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+    add_library(ut3 SHARED src/main.cpp src/game_check.cpp)
+    set_target_properties(ut3 PROPERTIES OUTPUT_NAME main)
+    # Android 15 devices may use 16 KB pages: align the segments for them.
+    target_link_options(ut3 PRIVATE -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
+else()
+    add_executable(ut3 src/main.cpp src/game_check.cpp)
+endif()
 
 # The image digest of the default.xex the code was generated from
 # (ut3_manifest.toml), for src/game_check.cpp: a disc with any other executable
@@ -48,7 +58,14 @@ if(APPLE)
     target_link_libraries(ut3 PRIVATE "-framework CoreFoundation")
 endif()
 
-if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+if(ANDROID)
+    # The generated code and the app are the only objects built here; the SDK
+    # runtime (SDL included) and the GPU plugin are shared libraries that go
+    # into the APK next to libmain.so.
+    target_sources(ut3 PRIVATE src/touch_layout_ut3.cpp)
+    target_link_libraries(ut3 PRIVATE android log)
+    rexglue_setup_target(ut3 GPU_PLUGINS xenos)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     enable_language(OBJCXX)
     target_sources(ut3 PRIVATE src/iso_import.mm src/ios_screen.mm src/touch_layout_ut3.cpp)
     set_source_files_properties(src/iso_import.mm src/ios_screen.mm

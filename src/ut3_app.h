@@ -1,8 +1,8 @@
-// ut3 - ReXGlue Recompiled Project (iOS)
+// ut3 - ReXGlue Recompiled Project (iOS, Android)
 //
-// Unreal Tournament 3 (Xbox 360) on the iOS port of ReXGlue. This class adds
-// what iOS needs: paths inside the app container, the disc image picker, and
-// the settings that suit an iPhone GPU through MoltenVK.
+// Unreal Tournament 3 (Xbox 360) on the iOS and Android ports of ReXGlue. This
+// class adds what a phone needs: paths inside the app's storage, the check of
+// the game files, and the settings that suit a phone GPU.
 
 #pragma once
 
@@ -18,6 +18,18 @@
 #include <rex/ui/windowed_app_context_sdl.h>
 #endif
 
+#if REX_PLATFORM_ANDROID
+#include "touch_layout_ut3.h"
+#include <SDL3/SDL_locale.h>
+#include <SDL3/SDL_messagebox.h>
+#include <SDL3/SDL_stdinc.h>
+#include <SDL3/SDL_system.h>
+#include <SDL3/SDL_video.h>
+#include <rex/audio/audio_system.h>
+#include <rex/chrono/clock.h>
+#include <rex/ui/windowed_app_context_sdl.h>
+#endif
+
 #include "game_check.h"
 
 #include <chrono>
@@ -28,6 +40,8 @@
 
 #if REX_PLATFORM_MAC
 #include <CoreFoundation/CoreFoundation.h>
+#endif
+#if REX_PLATFORM_MAC || REX_PLATFORM_ANDROID
 #include <rex/cvar_defaults.h>
 
 #include <algorithm>
@@ -166,11 +180,113 @@ class Ut3App : public rex::ReXApp {
   }
 #endif
 
+#if REX_PLATFORM_ANDROID
+  // Android: the launcher activity (Ut3LauncherActivity) copies the disc image,
+  // or the extracted disc, into the app's external files directory before it
+  // starts this activity, so by now the game is there or the user was told why
+  // not. The layout mirrors the iOS one:
+  //
+  //   <files>/game.iso | <files>/game/   the disc image or the extracted disc
+  //   <files>/userdata/                  saves and the profile
+  //   <files>/cache/                     shader cache
+  //   <files>/ut3.toml                   settings
+  std::optional<rex::PathConfig> OnFinalizePaths(
+      const rex::PathConfig& defaults, std::function<void(rex::PathConfig)> resume) override {
+    (void)resume;
+    std::error_code ec;
+    std::string problem;
+    if (std::filesystem::is_regular_file(defaults.game_data_root, ec) ||
+        std::filesystem::is_regular_file(defaults.game_data_root / "default.xex", ec)) {
+      const ut3::GameSource game(defaults.game_data_root);
+      problem = ut3::CheckGame(game);
+      if (problem.empty()) {
+        SetLanguageDefault(game);
+        return defaults;
+      }
+    } else {
+      problem = "No game found in " + defaults.game_data_root.string() + ".";
+    }
+    REXLOG_ERROR("{}: {}", defaults.game_data_root.string(), problem);
+    rex::FlushLogging();
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Unreal Tournament 3", problem.c_str(),
+                             nullptr);
+    std::exit(EXIT_FAILURE);
+  }
+
+  void OnConfigurePaths(rex::PathConfig& paths) override {
+    const auto base = Documents();
+    std::error_code ec;
+    if (paths.game_data_root.empty()) {
+      paths.game_data_root = base / "game";
+    }
+    paths.user_data_root = base / "userdata";
+    paths.cache_root = base / "cache";
+    paths.config_path = base / "ut3.toml";
+    for (const auto& dir : {paths.game_data_root, paths.user_data_root, paths.cache_root}) {
+      std::filesystem::create_directories(dir, ec);
+    }
+    RunCleanupRequest(base, paths.game_data_root);
+    WriteDefaultConfig(paths.config_path);
+    SetDefaults();
+    // Before the SDK builds its on-screen gamepad from the layout.
+    Ut3InstallTouchLayout();
+    for (const auto& image : {base / "game.iso", base / "game.xiso", base / "game" / "game.iso"}) {
+      if (std::filesystem::is_regular_file(image, ec)) {
+        paths.game_data_root = image;
+        break;
+      }
+    }
+    // The launcher plays a disc image from where Android keeps it through an
+    // open descriptor (/proc/self/fd/N) and names it here.
+    if (const char* chosen = std::getenv("UT3_GAME_ROOT"); chosen && chosen[0]) {
+      paths.game_data_root = chosen;
+    }
+    REXLOG_INFO("Android paths: game={} config={}", paths.game_data_root.string(),
+                paths.config_path.string());
+  }
+
+  void OnPostSetup() override {
+    static_cast<rex::ui::SDLWindowedAppContext&>(app_context()).SetLifecycleCallback(
+        [this](bool backgrounded) {
+          if (backgrounded) {
+            static_cast<rex::audio::AudioSystem*>(runtime()->audio_system())->SetBackgrounded(true);
+            rex::chrono::Clock::SetPaused(true);
+            runtime()->graphics_system()->SetBackgrounded(true);
+            REXLOG_INFO("Android: gameplay suspended; session retained");
+            rex::FlushLogging();
+          } else {
+            rex::chrono::Clock::SetPaused(false);
+            static_cast<rex::audio::AudioSystem*>(runtime()->audio_system())->SetBackgrounded(false);
+            runtime()->graphics_system()->SetBackgrounded(false);
+            has_last_frame_ = false;
+            SDL_DisableScreenSaver();
+            REXLOG_INFO("Android: gameplay resumed in the existing session");
+          }
+        });
+    // The screen stays on while the game runs (a controller's input does not
+    // count as a touch for Android's own screen timeout).
+    SDL_DisableScreenSaver();
+    SetGuestFrameStats([this] { return SampleFrame(); });
+  }
+
+  void OnShutdown() override {
+    static_cast<rex::ui::SDLWindowedAppContext&>(app_context()).SetLifecycleCallback({});
+  }
+#endif
+
  private:
-#if REX_PLATFORM_IOS
+#if REX_PLATFORM_IOS || REX_PLATFORM_ANDROID
   static std::filesystem::path Documents() {
+#if REX_PLATFORM_ANDROID
+    const char* files = SDL_GetAndroidExternalStoragePath();
+    if (!files || !files[0]) {
+      files = SDL_GetAndroidInternalStoragePath();
+    }
+    return std::filesystem::path(files && files[0] ? files : ".");
+#else
     const char* home = std::getenv("HOME");
     return std::filesystem::path(home && home[0] ? home : ".") / "Documents";
+#endif
   }
 
   // Documents/cleanup.txt: game data paths to delete, one per line, relative to
@@ -208,8 +324,8 @@ class Ut3App : public rex::ReXApp {
 
 #endif
 
-#if REX_PLATFORM_MAC
-#if REX_PLATFORM_IOS
+#if REX_PLATFORM_MAC || REX_PLATFORM_ANDROID
+#if REX_PLATFORM_IOS || REX_PLATFORM_ANDROID
   static void WriteDefaultConfig(const std::filesystem::path& path) {
     if (std::filesystem::exists(path)) {
       return;
@@ -218,7 +334,7 @@ class Ut3App : public rex::ReXApp {
     if (!out) {
       return;
     }
-    out << "# Unreal Tournament 3 settings. Edit in the Files app; takes effect on relaunch.\n"
+    out << "# Unreal Tournament 3 settings. Edit in a file manager or over adb; takes effect on relaunch.\n"
            "gpu_plugin = \"xenos\"\n"
            "\n"
            "# The game renders 16:9 and the panel is wider.\n"
@@ -264,6 +380,29 @@ class Ut3App : public rex::ReXApp {
         {"es", 5, "esn"}, {"it", 6, "ita"}, {"ko", 7, "kor"}, {"zh", 8, "cht"},
         {"pt", 9, "ptb"}, {"pl", 11, "pol"}, {"ru", 12, "rus"},
     };
+#if REX_PLATFORM_ANDROID
+    int count = 0;
+    SDL_Locale** locales = SDL_GetPreferredLocales(&count);
+    if (!locales) {
+      return;
+    }
+    for (int i = 0; i < count; ++i) {
+      if (!locales[i] || !locales[i]->language) {
+        continue;
+      }
+      const std::string two(locales[i]->language);
+      const auto match = std::find_if(std::begin(kLanguages), std::end(kLanguages),
+                                      [&](const auto& entry) { return two == entry.device; });
+      if (match == std::end(kLanguages) ||
+          !game.Exists(std::string("UTGame/Localization/Coalesced.") + match->unreal)) {
+        continue;
+      }
+      rex::cvar::SetDefaultByName("user_language", std::to_string(match->xbox));
+      REXLOG_INFO("Game language: {} (user_language {})", match->device, match->xbox);
+      break;
+    }
+    SDL_free(locales);
+#else
     CFArrayRef preferred = CFLocaleCopyPreferredLanguages();
     if (!preferred) {
       return;
@@ -286,6 +425,7 @@ class Ut3App : public rex::ReXApp {
       break;
     }
     CFRelease(preferred);
+#endif
   }
 
   static void SetDefaults() {

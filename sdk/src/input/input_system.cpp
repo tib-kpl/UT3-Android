@@ -358,7 +358,7 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
       input->AddDriver(std::move(mnk_driver));
     }
 
-#if REX_PLATFORM_IOS
+#if REX_PLATFORM_IOS || REX_PLATFORM_ANDROID
     // On-screen gamepad. Ahead of the NOP driver so that, with no pad attached,
     // the guest reads its capabilities rather than the NOP stand-in's.
     input->AddDriver(std::make_unique<touch::TouchInputDriver>(nullptr, 0));

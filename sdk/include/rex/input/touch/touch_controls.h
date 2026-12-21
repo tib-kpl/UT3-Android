@@ -13,6 +13,7 @@
 #include <functional>
 
 namespace rex::ui {
+class ImGuiDrawer;
 class Window;
 }
 
@@ -23,9 +24,11 @@ struct TouchControlsHooks {
   // The full-screen look area then steps aside so taps reach the dialog; the
   // buttons stay and drive the dialog's controller navigation.
   std::function<bool()> is_system_ui_active;
+  // Android draws the overlay with ImGui, on this drawer.
+  rex::ui::ImGuiDrawer* imgui_drawer = nullptr;
 };
 
-// Puts the on-screen gamepad over `window` where the platform has one (iOS);
+// Puts the on-screen gamepad over `window` where the platform has one (iOS, Android);
 // elsewhere both are no-ops. The `touch_controls` cvar decides when it shows.
 // UI thread only.
 void InstallTouchControls(rex::ui::Window* window, TouchControlsHooks hooks = {});

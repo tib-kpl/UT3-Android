@@ -45,6 +45,9 @@ target_sources(rexinput PRIVATE
     touch/touch_input_resolver.cpp
     touch/touch_layout.cpp
 )
+if(ANDROID)
+    target_sources(rexinput PRIVATE touch/touch_controls_android.cpp)
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     target_sources(rexinput PRIVATE touch/touch_controls_ios.mm)
     set_source_files_properties(touch/touch_controls_ios.mm PROPERTIES

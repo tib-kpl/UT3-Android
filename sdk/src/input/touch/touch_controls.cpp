@@ -9,8 +9,8 @@
 #include <rex/input/touch/touch_controls.h>
 #include <rex/platform.h>
 
-// iOS builds touch_controls_ios.mm instead.
-#if !REX_PLATFORM_IOS
+// iOS builds touch_controls_ios.mm, Android touch_controls_android.cpp, instead.
+#if !REX_PLATFORM_IOS && !REX_PLATFORM_ANDROID
 
 namespace rex::input::touch {
 
@@ -23,4 +23,4 @@ void RemoveTouchControls() {}
 
 }  // namespace rex::input::touch
 
-#endif  // !REX_PLATFORM_IOS
+#endif  // !REX_PLATFORM_IOS && !REX_PLATFORM_ANDROID

@@ -432,6 +432,7 @@ bool ReXApp::SetupPresentation() {
   // its buttons drive the dialog, so the swipe-look area has to step aside.
   rex::input::touch::TouchControlsHooks touch_hooks;
   touch_hooks.is_system_ui_active = [] { return kernel::xam::xeXamIsUIActive(); };
+  touch_hooks.imgui_drawer = imgui_drawer_.get();
   rex::input::touch::InstallTouchControls(window_.get(), std::move(touch_hooks));
 
   return true;

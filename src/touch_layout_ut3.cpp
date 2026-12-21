@@ -50,7 +50,10 @@
 #include <string_view>
 #include <thread>
 
+#include <rex/platform.h>
+#if REX_PLATFORM_IOS
 #include <dispatch/dispatch.h>
+#endif
 
 #include <rex/filesystem/open_observer.h>
 #include <rex/input/input.h>
@@ -131,6 +134,50 @@ TouchControlDefinition ToggleButton(const char* icon) {
   toggle.visual_opacity = 0.75f;
   return toggle;
 }
+
+#if !REX_PLATFORM_IOS
+// The controls name SF Symbols and bundled PNGs; Android has neither, so each
+// icon is replaced by a short caption (the overlay draws the label).
+TouchLayoutModel WithGlyphs(TouchLayoutModel layout) {
+  static const struct {
+    const char* icon;
+    const char* label;
+  } kGlyphs[] = {
+      {"ut3_fire", "FIRE"},          {"ut3_altfire", "ALT"},
+      {"ut3_jump", "JUMP"},          {"ut3_wheel", "WEAPON"},
+      {"sf:hand.raised.fill", "USE"}, {"sf:figure.fall", "FEIGN"},
+      {"sf:list.number", "SCORES"},  {"sf:pause.fill", "II"},
+      {"sf:list.bullet", "MENU"},    {"sf:gamecontroller.fill", "PAD"},
+      {"sf:chevron.up", "^"},        {"sf:chevron.down", "v"},
+      {"sf:chevron.left", "<"},      {"sf:chevron.right", ">"},
+      {"sf:checkmark", "A"},         {"sf:arrow.uturn.backward", "B"},
+      {"sf:play.fill", "GO"},        {"sf:arrow.triangle.2.circlepath", "NEXT"},
+  };
+  for (auto& control : layout.controls) {
+    if (control.icon.empty()) {
+      continue;
+    }
+    std::string label;
+    for (const auto& glyph : kGlyphs) {
+      if (control.icon == glyph.icon) {
+        label = glyph.label;
+        break;
+      }
+    }
+    if (label.empty()) {
+      // An icon this table does not know: the control's own name, shortened.
+      for (char c : control.identifier) {
+        if (c == '_' || label.size() >= 5) break;
+        label.push_back(char(std::toupper(static_cast<unsigned char>(c))));
+      }
+    }
+    control.label = label;
+    control.label_hidden = false;
+    control.icon.clear();
+  }
+  return layout;
+}
+#endif
 
 TouchLayoutModel GameplayLayout() {
   TouchLayoutModel layout;
@@ -295,6 +342,7 @@ void ShowScheme(Scheme scheme) {
     return;
   }
   REXLOG_INFO("Touch controls: {} scheme", scheme == Scheme::kMenu ? "menu" : "gameplay");
+#if REX_PLATFORM_IOS
   // The overlay reads the layout on the UI thread; replace it there.
   dispatch_async_f(dispatch_get_main_queue(), reinterpret_cast<void*>(intptr_t(scheme)),
                    [](void* context) {
@@ -302,6 +350,11 @@ void ShowScheme(Scheme scheme) {
                      GetTouchRuntimeModel().SetLayout(scheme == Scheme::kMenu ? MenuLayout()
                                                                               : GameplayLayout());
                    });
+#else
+  // The Android overlay rebuilds from the layout generation on its next frame.
+  GetTouchRuntimeModel().SetLayout(scheme == Scheme::kMenu ? WithGlyphs(MenuLayout())
+                                                           : WithGlyphs(GameplayLayout()));
+#endif
 }
 
 // Map loads decide the scheme: the front end has menus, match maps gameplay.
@@ -384,7 +437,11 @@ extern "C" REX_FUNC(sub_822ED908) {
 
 void Ut3InstallTouchLayout() {
   // The game boots into the front end.
+#if REX_PLATFORM_IOS
   GetTouchRuntimeModel().SetLayout(MenuLayout());
+#else
+  GetTouchRuntimeModel().SetLayout(WithGlyphs(MenuLayout()));
+#endif
   rex::filesystem::SetFileOpenObserver(OnFileOpened);
   std::thread(WatchButtons).detach();
 }
