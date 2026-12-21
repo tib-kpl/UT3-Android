@@ -25,6 +25,9 @@
 #include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_system.h>
 #include <SDL3/SDL_video.h>
+#include <adrenotools/driver.h>
+#include <dlfcn.h>
+#include <rex/ui/vulkan/loader_override.h>
 #include <rex/audio/audio_system.h>
 #include <rex/chrono/clock.h>
 #include <rex/ui/windowed_app_context_sdl.h>
@@ -241,8 +244,31 @@ class Ut3App : public rex::ReXApp {
     if (const char* chosen = std::getenv("UT3_GAME_ROOT"); chosen && chosen[0]) {
       paths.game_data_root = chosen;
     }
+    OpenCustomVulkanDriver();
     REXLOG_INFO("Android paths: game={} config={}", paths.game_data_root.string(),
                 paths.config_path.string());
+  }
+
+  // A Vulkan driver imported in the launcher (Turnip, for Adreno GPUs) is opened
+  // before the renderer creates its instance. Any failure leaves the phone's own
+  // driver in use.
+  static void OpenCustomVulkanDriver() {
+    const char* name = std::getenv("UT3_VK_DRIVER_NAME");
+    const char* dir = std::getenv("UT3_VK_DRIVER_DIR");
+    const char* hooks = std::getenv("UT3_VK_HOOK_DIR");
+    const char* tmp = std::getenv("UT3_VK_TMP_DIR");
+    if (!name || !dir || !hooks || !name[0]) {
+      return;
+    }
+    void* vulkan = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, tmp, hooks, dir,
+                                              name, nullptr, nullptr);
+    if (!vulkan) {
+      REXLOG_ERROR("Custom Vulkan driver {}{} could not be opened; using the system driver", dir,
+                   name);
+      return;
+    }
+    rex::ui::vulkan::SetLoaderHandleOverride(vulkan);
+    REXLOG_INFO("Custom Vulkan driver: {}{}", dir, name);
   }
 
   void OnPostSetup() override {

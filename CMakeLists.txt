@@ -64,6 +64,15 @@ if(ANDROID)
     # into the APK next to libmain.so.
     target_sources(ut3 PRIVATE src/touch_layout_ut3.cpp)
     target_link_libraries(ut3 PRIVATE android log)
+    # libadrenotools: loads a custom Vulkan driver (Turnip) imported by the player.
+    # Its hook libraries (libhook_impl.so, libmain_hook.so, ...) go into the APK too.
+    set(UT3_ADRENOTOOLS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libadrenotools"
+        CACHE PATH "libadrenotools checkout (android/build_wsl.sh fetches it)")
+    add_subdirectory("${UT3_ADRENOTOOLS_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/adrenotools")
+    foreach(hook adrenotools hook_impl main_hook file_redirect_hook gsl_alloc_hook)
+        target_link_options(${hook} PRIVATE -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
+    endforeach()
+    target_link_libraries(ut3 PRIVATE adrenotools)
     rexglue_setup_target(ut3 GPU_PLUGINS xenos)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     enable_language(OBJCXX)

@@ -9,6 +9,9 @@ game_xex/
 generated/*
 !generated/rexglue.cmake
 
+# Fetched by android/build_wsl.sh.
+third_party/libadrenotools/
+
 # Build output, logs and anything a test run writes.
 out/
 *.log

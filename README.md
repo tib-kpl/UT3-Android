@@ -160,21 +160,26 @@ The code generator needs help in a few places, all in `config/`:
 The same recompiled game also builds as an Android APK (arm64-v8a, Android 9 or later, Vulkan 1.1).
 The code is shared with the iOS port; what differs is the app around it: an SDL3 activity, a launcher
 screen that takes the disc image, an on-screen gamepad drawn with ImGui (`sdk/src/input/touch/
-touch_controls_android.cpp`) and the Android parts of the SDK. **This build has been compiled and
-packaged, but not run on a device yet**: expect problems that only a phone shows.
+touch_controls_android.cpp`) and the Android parts of the SDK. **This build runs on a phone** (tested on an AYN Odin 2 Portal, Adreno 740); expect rough edges on others.
 
 ### Playing
 
-1. Install `UT3.apk` (sideload it; it is signed with a debug key).
-2. Open the app and choose your disc image (ISO/XISO of the Xbox 360 game):
-   - *copy into the app* puts it in `Android/data/com.devz.ut3/files/game.iso` (about 7.5 GB free needed);
-   - *play from where it is* keeps the file where it is and reads it through Android's document
-     picker (experimental).
+1. Install `UT3-Android.apk` from the Releases page (sideload it).
+2. At the first launch the app asks for your disc image (ISO/XISO of the Xbox 360 game). Choose
+   how to install it:
+   - *copy the ISO as it is* (about 7.5 GB) or *extract the game files* (about 6 GB, a little
+     smoother: no disc image to walk through);
+   - onto the phone's storage or the **SD card**;
+   - or *play from where it is*, read through Android's document picker (experimental).
    You can also put `game.iso`, or the extracted disc in a `game` folder, in
    `Android/data/com.devz.ut3/files/` yourself (USB or `adb push`).
-3. Tap *Play*. The on-screen gamepad shows while no controller is connected; a Bluetooth or USB
-   controller works too. Settings are in `ut3.toml` next to the game; the log is in logcat
-   (`adb logcat -s ut3`) and `userdata/`.
+3. From then on the app checks the game's files at each start and goes straight into the game; the
+   install screen only shows when something is missing.
+4. In game, **Select + Start** (or the gear icon on the touch screen while no controller is
+   connected) opens the Android menu: frame rate, on-screen gamepad, **import of a Vulkan driver**
+   (a Turnip `.zip` for Adreno GPUs, loaded with libadrenotools; no driver ships with the app) and
+   the game files (back to the install screen). The on-screen gamepad shows while no controller is
+   connected. Settings are in `ut3.toml` next to the game; the log is in logcat (`adb logcat -s ut3`).
 
 ### Building
 

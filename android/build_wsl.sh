@@ -47,8 +47,12 @@ cmake --preset android-arm64 -Wno-dev -DCMAKE_C_COMPILER= -DCMAKE_CXX_COMPILER=
 cmake --build --preset android-arm64-release --parallel "$JOBS"
 cmake --install out/build/android-arm64 --config Release
 
-# 4. The game: libmain.so, the recompiled code plus the app.
+# 4. The game: libmain.so, the recompiled code plus the app. libadrenotools
+#    (custom Vulkan drivers) is fetched next to it, with its submodule.
 cd "$ROOT"
+if [ ! -f third_party/libadrenotools/CMakeLists.txt ]; then
+  git clone --recursive --depth 1 https://github.com/bylaws/libadrenotools third_party/libadrenotools
+fi
 cmake --preset android-arm64-release
 cmake --build --preset android-arm64-release --parallel "$JOBS"
 
@@ -57,5 +61,9 @@ mkdir -p "$OUT_LIBS"
 "$STRIP" --strip-unneeded -o "$OUT_LIBS/libmain.so" out/build/android-arm64-release/libmain.so
 for lib in librexruntime.so librexgpu-xenos.so; do
   "$STRIP" --strip-unneeded -o "$OUT_LIBS/$lib" "$REXGLUE_ANDROID_SDK/lib/$lib"
+done
+# libadrenotools' hooks: they have to sit in the app's native library folder.
+for hook in libhook_impl.so libmain_hook.so libfile_redirect_hook.so libgsl_alloc_hook.so; do
+  "$STRIP" --strip-unneeded -o "$OUT_LIBS/$hook" "$(find out/build/android-arm64-release/adrenotools -name "$hook" | head -1)"
 done
 ls -l "$OUT_LIBS"

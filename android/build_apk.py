@@ -19,7 +19,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 HERE = Path(__file__).resolve().parent
-LIBS = ["libmain.so", "librexruntime.so", "librexgpu-xenos.so"]
+LIBS = ["libmain.so", "librexruntime.so", "librexgpu-xenos.so",
+        "libhook_impl.so", "libmain_hook.so", "libfile_redirect_hook.so", "libgsl_alloc_hook.so"]
 ICON = ROOT / "ios" / "icons" / "AppIcon1024.png"
 ICON_SIZES = {"mdpi": 48, "hdpi": 72, "xhdpi": 96, "xxhdpi": 144, "xxxhdpi": 192}
 
@@ -91,9 +92,11 @@ def main():
     sources = sorted(str(p) for p in list((HERE / "java").rglob("*.java")) + list(sdl_java.rglob("*.java")))
     run([tool(jdk / "javac"), "-source", "8", "-target", "8", "-Xlint:-options", "-nowarn",
          "-classpath", android_jar, "-d", classes, *sources])
-    class_files = sorted(str(p) for p in classes.rglob("*.class"))
+    # One jar instead of every class on the command line: Windows limits its length.
+    classes_jar = stage / "classes.jar"
+    run([tool(jdk / "jar"), "cf", classes_jar, "-C", classes, "."])
     run([tool(build_tools / "d8"), "--release", "--min-api", "28", "--lib", android_jar,
-         "--output", stage, *class_files])
+         "--output", stage, classes_jar])
 
     # Resources and manifest.
     make_icons(res)

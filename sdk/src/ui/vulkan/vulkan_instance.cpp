@@ -19,6 +19,7 @@
 #include <rex/logging.h>
 #include <rex/platform.h>
 #include <rex/ui/vulkan/instance.h>
+#include <rex/ui/vulkan/loader_override.h>
 #include <rex/ui/vulkan/presenter.h>
 
 #if REX_PLATFORM_MAC
@@ -39,6 +40,12 @@ REXCVAR_DEFINE_BOOL(vulkan_log_debug_messages, true, "UI/Vulkan", "Log Vulkan de
 namespace rex {
 namespace ui {
 namespace vulkan {
+
+static void* g_loader_handle_override = nullptr;
+
+void SetLoaderHandleOverride(void* handle) {
+  g_loader_handle_override = handle;
+}
 
 std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
                                                        const bool try_enable_validation) {
@@ -84,7 +91,14 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
     return nullptr;
   }
 #else
-  loader_loaded = vulkan_instance->loader_.Load(platform::lib_names::kVulkanLoader);
+  if (g_loader_handle_override) {
+    vulkan_instance->loader_.Adopt(g_loader_handle_override);
+    g_loader_handle_override = nullptr;
+    loader_loaded = true;
+    REXLOG_INFO("Using the Vulkan loader opened by the app");
+  } else {
+    loader_loaded = vulkan_instance->loader_.Load(platform::lib_names::kVulkanLoader);
+  }
   if (!loader_loaded) {
     REXLOG_ERROR("Failed to load {}", platform::lib_names::kVulkanLoader);
     return nullptr;

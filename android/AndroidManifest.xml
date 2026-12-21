@@ -44,6 +44,14 @@
             </intent-filter>
         </activity>
 
+        <!-- Restarts the app in a new process (own process: it outlives the game's). -->
+        <activity
+            android:name=".RestartActivity"
+            android:exported="false"
+            android:process=":restart"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true" />
+
         <activity
             android:name=".Ut3Activity"
             android:exported="false"
