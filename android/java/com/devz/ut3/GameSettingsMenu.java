@@ -523,7 +523,38 @@ final class GameSettingsMenu extends Dialog {
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
-        return key(event) || super.dispatchKeyEvent(event);
+        if (key(event)) return true;
+        int direction = focusDirection(event.getKeyCode());
+        if (direction != 0) {
+            // Views first (a choice row or a slider takes left/right), then move the focus
+            // ourselves: a pad's hat arrives as synthetic keys, which Android does not turn
+            // into focus moves, and the Odin's d-pad is a hat.
+            boolean handled = super.dispatchKeyEvent(event);
+            if (!handled && event.getAction() == KeyEvent.ACTION_DOWN) moveFocus(direction);
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    private static int focusDirection(int code) {
+        switch (code) {
+            case KeyEvent.KEYCODE_DPAD_UP: return View.FOCUS_UP;
+            case KeyEvent.KEYCODE_DPAD_DOWN: return View.FOCUS_DOWN;
+            case KeyEvent.KEYCODE_DPAD_LEFT: return View.FOCUS_LEFT;
+            case KeyEvent.KEYCODE_DPAD_RIGHT: return View.FOCUS_RIGHT;
+            default: return 0;
+        }
+    }
+
+    private void moveFocus(int direction) {
+        View focus = getCurrentFocus();
+        if (focus == null) {
+            ArrayList<View> focusables = rows.getFocusables(View.FOCUS_FORWARD);
+            if (!focusables.isEmpty()) focusables.get(0).requestFocus();
+            return;
+        }
+        View next = focus.focusSearch(direction);
+        if (next != null && next != focus) next.requestFocus(direction);
     }
 
     @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
