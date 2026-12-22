@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -155,12 +156,19 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
 
   const ui::vulkan::VulkanDevice::Functions& dfn =
       command_processor_.GetVulkanDevice()->functions();
+  // Perf diagnostics of the Android port: what a frame asks of the GPU, logged
+  // as per-second averages every 5 s.
+  static uint32_t command_counts[32] = {};
+  static uint32_t executions = 0;
+  static auto last_log = std::chrono::steady_clock::now();
+  ++executions;
   const uintmax_t* stream = command_stream_.data();
   size_t stream_remaining = command_stream_.size();
   while (stream_remaining) {
     const CommandHeader& header = *reinterpret_cast<const CommandHeader*>(stream);
     stream += kCommandHeaderSizeElements;
     stream_remaining -= kCommandHeaderSizeElements;
+    ++command_counts[uint32_t(header.command)];
 
     switch (header.command) {
       case Command::kVkBeginRenderPass: {
@@ -437,6 +445,28 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
 
     stream += header.arguments_size_elements;
     stream_remaining -= header.arguments_size_elements;
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  if (now - last_log >= std::chrono::seconds(5)) {
+    const double seconds = std::chrono::duration<double>(now - last_log).count();
+    auto per_s = [&](Command c) { return uint32_t(command_counts[uint32_t(c)] / seconds); };
+    REXGPU_INFO(
+        "gpu cmds/s: submits {}, draws {} + indexed {}, renderpasses {} + dynamic {}, "
+        "barriers {}, pipelines {}, descsets {}, dispatch {}, copy buf {} + buf2img {}, "
+        "clears {} + {}, queries {}",
+        uint32_t(executions / seconds), per_s(Command::kVkDraw), per_s(Command::kVkDrawIndexed),
+        per_s(Command::kVkBeginRenderPass), per_s(Command::kVkBeginRendering),
+        per_s(Command::kVkPipelineBarrier), per_s(Command::kVkBindPipeline),
+        per_s(Command::kVkBindDescriptorSets), per_s(Command::kVkDispatch),
+        per_s(Command::kVkCopyBuffer), per_s(Command::kVkCopyBufferToImage),
+        per_s(Command::kVkClearAttachments), per_s(Command::kVkClearColorImage),
+        per_s(Command::kVkBeginQuery));
+    for (uint32_t& count : command_counts) {
+      count = 0;
+    }
+    executions = 0;
+    last_log = now;
   }
 }
 
