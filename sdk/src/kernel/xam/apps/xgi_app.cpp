@@ -9,9 +9,17 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <cstring>
+#include <random>
+
 #include <rex/kernel/xam/apps/xgi_app.h>
 #include <rex/logging.h>
 #include <rex/thread.h>
+
+namespace rex::kernel::xam {
+uint32_t LocalIPv4();
+void LocalMac(uint32_t ip, uint8_t mac[6]);
+}  // namespace rex::kernel::xam
 
 namespace rex {
 namespace kernel {
@@ -107,11 +115,39 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
       uint32_t session_info_ptr = memory::load_and_swap<uint32_t>(buffer + 20);
       uint32_t nonce_ptr = memory::load_and_swap<uint32_t>(buffer + 24);
 
-      REXKRNL_DEBUG(
-          "XGISessionCreateImpl({:08X}, {:08X}, {}, {}, {:08X}, {:08X}, "
-          "{:08X})",
+      REXKRNL_INFO(
+          "XGISessionCreateImpl({:08X}, flags {:08X}, {}, {}, {:08X}, info {:08X}, "
+          "nonce {:08X})",
           session_ptr, flags, num_slots_public, num_slots_private, user_xuid, session_info_ptr,
           nonce_ptr);
+      // A host gets its session description from the system: an id, its own address (which
+      // the system-link beacon carries to the clients, who connect to it) and a key. Those
+      // joining are handed the host's description, and keep it.
+      constexpr uint32_t kSessionHost = 0x1;
+      std::random_device random;
+      if (session_info_ptr && (flags & kSessionHost)) {
+        uint8_t* info = memory_->TranslateVirtual(session_info_ptr);
+        // XSESSION_INFO: XNKID sessionID[8], XNADDR hostAddress[36], XNKEY keyExchangeKey[16].
+        std::memset(info, 0, 60);
+        for (int i = 0; i < 8; ++i) {
+          info[i] = static_cast<uint8_t>(random());
+        }
+        info[0] &= 0x0F;  // system link (not an online XNKID)
+        const uint32_t ip = rex::kernel::xam::LocalIPv4();
+        std::memcpy(info + 8, &ip, 4);  // XNADDR.ina, network order
+        rex::kernel::xam::LocalMac(ip, info + 8 + 10);
+        for (int i = 0; i < 16; ++i) {
+          info[44 + i] = static_cast<uint8_t>(random());
+        }
+        REXKRNL_INFO("XGISessionCreateImpl: hosting as {}.{}.{}.{}", info[8], info[9], info[10],
+                     info[11]);
+      }
+      if (nonce_ptr) {
+        uint8_t* nonce = memory_->TranslateVirtual(nonce_ptr);
+        for (int i = 0; i < 8; ++i) {
+          nonce[i] = static_cast<uint8_t>(random());
+        }
+      }
       return X_E_SUCCESS;
     }
     case 0x000B0011: {

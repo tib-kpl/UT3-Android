@@ -181,6 +181,21 @@ touch_controls_android.cpp`) and the Android parts of the SDK. **This build runs
    the game files (back to the install screen). The on-screen gamepad shows while no controller is
    connected. Settings are in `ut3.toml` next to the game; the log is in logcat (`adb logcat -s ut3`).
 
+### Frame rate counter
+
+Menu (Select + Start) > Display > FPS counter turns on a small readout of the game's real frame
+rate. Drag it where you want it. The same figure is logged every 5 seconds in
+`userdata/logs/ut3_NNN.log` (`swap rate`).
+
+### System link (LAN)
+
+Two devices on the same Wi-Fi can play together: one picks Multiplayer > Host Game (game type
+"System Link"), the other Multiplayer > Custom Game with the same game type and joins from the
+list. The Xbox 360's system link is plain UDP (broadcast discovery on port 14001, play on 7777),
+so only the XNet address and link-status calls, the session description the host broadcasts and
+the Winsock-to-Linux socket details had to be provided. Both devices need the same game files.
+Xbox Live and online matchmaking are not implemented.
+
 ### Building
 
 The native half builds on Linux or WSL2, the APK on any machine with the Android SDK (build-tools,

@@ -17,6 +17,7 @@
 #include <rex/system/xsocket.h>
 // #include <rex/system/xnet.h>
 
+#include <rex/logging.h>
 #include <rex/net/socket.h>
 
 // Standard socket types used by Xbox API emulation
@@ -126,6 +127,13 @@ X_STATUS XSocket::SetOption(uint32_t level, uint32_t optname, void* optval_ptr, 
   } else if (optlen == 4) {
     // Integer options are big-endian in guest memory.
     int value = static_cast<int>(rex::byte_swap(*reinterpret_cast<uint32_t*>(optval_ptr)));
+    if (native_name == SO_RCVBUF || native_name == SO_SNDBUF) {
+      // The console's networking stack has its own buffer sizes (and 0 means its default):
+      // a tiny or zero Linux buffer would drop nearly every datagram.
+      if (value < 262144) {
+        value = 262144;
+      }
+    }
     ret = setsockopt(native_handle_, native_level, native_name, &value, sizeof(value));
   } else {
     ret = setsockopt(native_handle_, native_level, native_name, optval_ptr, optlen);
@@ -285,7 +293,9 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADD
   if (from) {
     from->sin_family = nfrom.sin_family;
     from->sin_addr = ntohl(nfrom.sin_addr.s_addr);  // BE <- BE
-    from->sin_port = nfrom.sin_port;
+    // The port is network order already: keep its bytes (assigning the 16-bit value to a
+    // big-endian field would swap them, and the game would answer to the wrong port).
+    std::memcpy(&from->sin_port, &nfrom.sin_port, sizeof(nfrom.sin_port));
     std::memset(from->x_sin_zero, 0, sizeof(from->x_sin_zero));
   }
 

@@ -12,6 +12,11 @@
 // Disable warnings about unused parameters for kernel functions
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
+#include <cerrno>
+#include <chrono>
+#include <map>
+#include <mutex>
+#include <vector>
 #include <cstring>
 
 #if REX_PLATFORM_MAC
@@ -47,6 +52,10 @@
 #include <net/if.h>
 #endif
 #endif
+
+// Per-packet tracing of the sockets (set to true to debug system link).
+constexpr bool kNetTrace = false;
+#define NET_TRACE(...)             do {                               if (kNetTrace) {                   REXKRNL_INFO(__VA_ARGS__);     }                              } while (0)
 
 namespace rex {
 namespace kernel {
@@ -219,6 +228,74 @@ uint32_t LocalIPv4() {
 #endif
 }
 
+// Machines this host has recently heard from (source address, host byte order value as the
+// game's sockaddr holds it). A broadcast reply is also sent to each of them directly: some
+// Wi-Fi setups deliver a client's broadcast to the host but not the host's back to the client.
+struct RecentPeers {
+  std::mutex mutex;
+  std::map<uint32_t, std::chrono::steady_clock::time_point> last_heard;
+
+  void Heard(uint32_t ip) {
+    if (!ip || ip == 0xFFFFFFFFu) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    last_heard[ip] = std::chrono::steady_clock::now();
+  }
+
+  std::vector<uint32_t> Recent() {
+    std::vector<uint32_t> out;
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(mutex);
+    for (auto it = last_heard.begin(); it != last_heard.end();) {
+      if (now - it->second > std::chrono::seconds(60)) {
+        it = last_heard.erase(it);
+      } else {
+        out.push_back(it->first);
+        ++it;
+      }
+    }
+    return out;
+  }
+};
+
+// A datagram that reaches the game both by broadcast and by the direct copy above would show
+// twice (two rows for one server): the second identical one within a moment is dropped.
+bool IsRecentDuplicate(uint32_t socket_handle, uint32_t ip, uint16_t port, const uint8_t* data,
+                       int length) {
+  struct Last {
+    uint32_t ip = 0;
+    uint16_t port = 0;
+    int length = 0;
+    uint64_t hash = 0;
+    std::chrono::steady_clock::time_point at{};
+  };
+  static std::mutex mutex;
+  static std::map<uint32_t, Last> last_by_socket;
+  uint64_t hash = 1469598103934665603ull;
+  for (int i = 0; i < length; ++i) {
+    hash = (hash ^ data[i]) * 1099511628211ull;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lock(mutex);
+  Last& last = last_by_socket[socket_handle];
+  const bool duplicate = last.ip == ip && last.port == port && last.length == length &&
+                         last.hash == hash && now - last.at < std::chrono::milliseconds(100);
+  if (!duplicate) {
+    last.ip = ip;
+    last.port = port;
+    last.length = length;
+    last.hash = hash;
+    last.at = now;
+  }
+  return duplicate;
+}
+
+RecentPeers& Peers() {
+  static RecentPeers* peers = new RecentPeers();
+  return *peers;
+}
+
 // A MAC address for the host, derived from its IP (the console's own is not known).
 void LocalMac(uint32_t ip, uint8_t mac[6]) {
   mac[0] = 0x02;
@@ -227,6 +304,7 @@ void LocalMac(uint32_t ip, uint8_t mac[6]) {
 }
 
 u32 NetDll_XNetStartup_entry(u32 caller, ppc_ptr_t<XNetStartupParams> params) {
+  REXKRNL_INFO("net: XNetStartup flags={:#x}", params ? uint32_t(params->cfgFlags) : 0u);
   if (params) {
     assert_true(params->cfgSizeOfStruct == sizeof(XNetStartupParams));
     std::memcpy(&xnet_startup_params, params, sizeof(XNetStartupParams));
@@ -480,6 +558,10 @@ struct XnAddrStatus {
 };
 
 u32 NetDll_XNetGetTitleXnAddr_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr) {
+  static uint32_t logged = 0;
+  if (logged++ < 3) {
+    NET_TRACE("net: XNetGetTitleXnAddr ip={:#x}", LocalIPv4());
+  }
   // The host's real address, so system link works over the local network.
   const uint32_t ip = LocalIPv4();
   addr_ptr->ina.s_addr = ip;
@@ -536,6 +618,18 @@ u32 NetDll_XNetXnAddrToInAddr_entry(u32 caller, ppc_ptr_t<XNADDR> xn_addr, mappe
     return 0x2726;  // WSAEINVAL
   }
   std::memcpy(in_addr, &xn_addr->ina, 4);
+  NET_TRACE("net: XNetXnAddrToInAddr ina={:02x}{:02x}{:02x}{:02x} online={:02x}{:02x}{:02x}{:02x} "
+               "mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+               reinterpret_cast<const uint8_t*>(&xn_addr->ina)[0],
+               reinterpret_cast<const uint8_t*>(&xn_addr->ina)[1],
+               reinterpret_cast<const uint8_t*>(&xn_addr->ina)[2],
+               reinterpret_cast<const uint8_t*>(&xn_addr->ina)[3],
+               reinterpret_cast<const uint8_t*>(&xn_addr->inaOnline)[0],
+               reinterpret_cast<const uint8_t*>(&xn_addr->inaOnline)[1],
+               reinterpret_cast<const uint8_t*>(&xn_addr->inaOnline)[2],
+               reinterpret_cast<const uint8_t*>(&xn_addr->inaOnline)[3], xn_addr->abEnet[0],
+               xn_addr->abEnet[1], xn_addr->abEnet[2], xn_addr->abEnet[3], xn_addr->abEnet[4],
+               xn_addr->abEnet[5]);
   return 0;
 }
 
@@ -627,6 +721,7 @@ u32 NetDll_XNetQosRelease_entry(u32 caller, ppc_ptr_t<XNQOS> qos) {
 
 u32 NetDll_XNetQosListen_entry(u32 caller, mapped_void id, mapped_void data, u32 data_size, u32 r7,
                                u32 flags) {
+  NET_TRACE("net: XNetQosListen(size={}, flags={:#x})", data_size, flags);
   return X_ERROR_FUNCTION_FAILED;
 }
 
@@ -646,6 +741,7 @@ u32 NetDll_inet_addr_entry(mapped_string addr_ptr) {
 }
 
 u32 NetDll_socket_entry(u32 caller, u32 af, u32 type, u32 protocol) {
+  NET_TRACE("net: socket(af={}, type={}, proto={})", af, type, protocol);
   XSocket* socket = new XSocket(REX_KERNEL_STATE());
   X_STATUS result =
       socket->Initialize(XSocket::AddressFamily((uint32_t)af), XSocket::Type((uint32_t)type),
@@ -670,6 +766,7 @@ u32 NetDll_closesocket_entry(u32 caller, u32 socket_handle) {
     return -1;
   }
 
+  NET_TRACE("net: closesocket({:#x})", socket_handle);
   // TODO: Absolutely delete this object. It is no longer valid after calling
   // closesocket.
   socket->Close();
@@ -707,6 +804,8 @@ u32 NetDll_setsockopt_entry(u32 caller, u32 socket_handle, u32 level, u32 optnam
   }
 
   X_STATUS status = socket->SetOption(level, optname, optval_ptr, optlen);
+  NET_TRACE("net: setsockopt(socket={:#x}, level={:#x}, opt={:#x}, len={}) = {}", socket_handle,
+               level, optname, optlen, XSUCCEEDED(status) ? 0 : -1);
   return XSUCCEEDED(status) ? 0 : -1;
 }
 
@@ -719,6 +818,8 @@ u32 NetDll_ioctlsocket_entry(u32 caller, u32 socket_handle, u32 cmd, mapped_void
   }
 
   X_STATUS status = socket->IOControl(cmd, arg_ptr);
+  NET_TRACE("net: ioctlsocket(socket={:#x}, cmd={:#x}) = {}", socket_handle, cmd,
+               XSUCCEEDED(status) ? 0 : -1);
   if (XFAILED(status)) {
     XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
     return -1;
@@ -737,6 +838,8 @@ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> nam
   }
 
   N_XSOCKADDR_IN native_name(name);
+  NET_TRACE("net: bind(socket={:#x}, port={}, addr={:#x})", socket_handle,
+               uint16_t(native_name.sin_port), uint32_t(native_name.sin_addr));
   X_STATUS status = socket->Bind(&native_name, namelen);
   if (XFAILED(status)) {
     XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
@@ -755,6 +858,7 @@ u32 NetDll_connect_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR> nam
   }
 
   N_XSOCKADDR native_name(name);
+  NET_TRACE("net: connect(socket={:#x})", socket_handle);
   X_STATUS status = socket->Connect(&native_name, namelen);
   if (XFAILED(status)) {
     XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
@@ -907,6 +1011,16 @@ i32 NetDll_select_entry(i32 caller, i32 nfds, ppc_ptr_t<x_fd_set> readfds,
     host_exceptfds.Store(exceptfds);
   }
 
+  {
+    static int selects = 0;
+    if (selects++ < 25 || ret > 0) {
+      static int positive = 0;
+      if (ret <= 0 || positive++ < 25) {
+        NET_TRACE("net: select(nfds={}, r={}, w={}, e={}) = {} errno={}", nfds, readfds ? 1 : 0,
+                     writefds ? 1 : 0, exceptfds ? 1 : 0, ret, ret < 0 ? errno : 0);
+      }
+    }
+  }
   // TODO(gibbed): modify ret to be what's actually copied to the guest fd_sets?
   return ret;
 }
@@ -919,7 +1033,12 @@ u32 NetDll_recv_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 bu
     return -1;
   }
 
-  return socket->Recv(buf_ptr, buf_len, flags);
+  int received = socket->Recv(buf_ptr, buf_len, flags);
+  static int recv_logged = 0;
+  if (received >= 0 && recv_logged++ < 40) {
+    NET_TRACE("net: recv(socket={:#x}) = {} bytes", socket_handle, received);
+  }
+  return received;
 }
 
 u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 buf_len,
@@ -949,6 +1068,39 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
     *fromlen_ptr = native_fromlen;
   }
 
+  if (ret >= 0 && from_ptr) {
+    Peers().Heard(uint32_t(from_ptr->sin_addr));
+    if (IsRecentDuplicate(socket_handle, uint32_t(from_ptr->sin_addr), uint16_t(from_ptr->sin_port),
+                          buf_ptr, ret)) {
+      XThread::SetLastError(0x2733);  // WSAEWOULDBLOCK: the copy is not delivered
+      return -1;
+    }
+  }
+  if (ret < 0) {
+    static std::mutex failures_mutex;
+    static std::map<uint32_t, int> failures;
+    std::lock_guard<std::mutex> lock(failures_mutex);
+    int& count = failures[socket_handle];
+    if (count++ < 4 || (count % 500) == 0) {
+      NET_TRACE("net: recvfrom(socket={:#x}) failed errno={} (#{})", socket_handle, errno,
+                   count);
+    }
+  }
+  if (ret >= 40 && ret <= 700) {
+    static int dumps = 0;
+    if (dumps++ < 4) {
+      std::string hex;
+      for (int i = 0; i < ret; ++i) {
+        hex += fmt::format("{:02x}", buf_ptr[i]);
+      }
+      NET_TRACE("net: packet {} bytes: {}", ret, hex);
+    }
+  }
+  if (ret >= 0) {
+    NET_TRACE("net: recvfrom(socket={:#x}) = {} bytes from {:#x}:{}", socket_handle, ret,
+                 from_ptr ? uint32_t(from_ptr->sin_addr) : 0u,
+                 from_ptr ? uint16_t(from_ptr->sin_port) : 0u);
+  }
   if (ret == -1) {
 // TODO: Better way of getting the error code
 #if REX_PLATFORM_WIN32
@@ -1012,7 +1164,12 @@ u32 NetDll_send_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 bu
     return -1;
   }
 
-  return socket->Send(buf_ptr, buf_len, flags);
+  int sent = socket->Send(buf_ptr, buf_len, flags);
+  static int send_logged = 0;
+  if (send_logged++ < 40) {
+    NET_TRACE("net: send(socket={:#x}, {} bytes) = {}", socket_handle, buf_len, sent);
+  }
+  return sent;
 }
 
 u32 NetDll_sendto_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 buf_len, u32 flags,
@@ -1025,7 +1182,25 @@ u32 NetDll_sendto_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 
   }
 
   N_XSOCKADDR_IN native_to(to_ptr);
-  return socket->SendTo(buf_ptr, buf_len, flags, &native_to, to_len);
+  int sent = socket->SendTo(buf_ptr, buf_len, flags, &native_to, to_len);
+  if (sent >= 0 && uint32_t(native_to.sin_addr) == 0xFFFFFFFFu) {
+    // Broadcast: also hand it to the machines heard from lately, directly.
+    const uint32_t own = ntohl(LocalIPv4());
+    for (uint32_t peer : Peers().Recent()) {
+      if (peer == own) {
+        continue;
+      }
+      N_XSOCKADDR_IN direct = native_to;
+      direct.sin_addr = peer;
+      int direct_sent = socket->SendTo(buf_ptr, buf_len, flags, &direct, to_len);
+      NET_TRACE("net: direct copy to {:#x}:{} = {} errno={}", peer, uint16_t(direct.sin_port),
+                   direct_sent, direct_sent < 0 ? errno : 0);
+    }
+  }
+  NET_TRACE("net: sendto(socket={:#x}, {} bytes, to {:#x}:{}) = {} errno={}", socket_handle,
+               buf_len, uint32_t(native_to.sin_addr), uint16_t(native_to.sin_port), sent,
+               sent < 0 ? errno : 0);
+  return sent;
 }
 
 u32 NetDll___WSAFDIsSet_entry(u32 socket_handle, ppc_ptr_t<x_fd_set> fd_set) {
