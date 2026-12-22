@@ -51,7 +51,11 @@ class GraphicsUploadBufferPool {
 
   // Request to write data in a single piece, creating a new page if the current
   // one doesn't have enough free space.
-  Page* Request(uint64_t submission_index, size_t size, size_t alignment, size_t& offset_out);
+  // tail_reserve: the page must also have this many bytes from the offset on
+  // (for a dynamic uniform buffer descriptor of a fixed range, which must stay
+  // within the buffer), though only size is consumed.
+  Page* Request(uint64_t submission_index, size_t size, size_t alignment, size_t& offset_out,
+                size_t tail_reserve = 0);
   // Request to write data in multiple parts, filling the buffer entirely.
   Page* RequestPartial(uint64_t submission_index, size_t size, size_t alignment, size_t& offset_out,
                        size_t& size_out);

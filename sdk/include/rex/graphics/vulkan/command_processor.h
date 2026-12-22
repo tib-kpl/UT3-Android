@@ -622,6 +622,21 @@ class VulkanCommandProcessor : public CommandProcessor {
 
   std::unique_ptr<ui::vulkan::VulkanUploadBufferPool> uniform_buffer_pool_;
 
+  // vulkan_dynamic_constants: the constant buffers are dynamic uniform buffers
+  // of fixed ranges, so a draw whose constants changed binds the (cached) set
+  // of the pages they are in with new offsets, instead of allocating and
+  // writing a descriptor set per change.
+  struct DynamicConstantsSet {
+    VkBuffer buffers[5];
+    VkDescriptorSet set;
+  };
+  bool dynamic_constants_ = false;
+  VkDescriptorPool dynamic_constants_pool_ = VK_NULL_HANDLE;
+  std::vector<DynamicConstantsSet> dynamic_constants_sets_;
+  uint32_t current_constant_dynamic_offsets_[5] = {};
+  VkDescriptorSet GetDynamicConstantsSet(const VkDescriptorBufferInfo* buffer_infos);
+  void ClearDynamicConstantsSets();
+
   // Descriptor set layouts used by different shaders.
   VkDescriptorSetLayout descriptor_set_layout_empty_ = VK_NULL_HANDLE;
   VkDescriptorSetLayout descriptor_set_layout_constants_ = VK_NULL_HANDLE;

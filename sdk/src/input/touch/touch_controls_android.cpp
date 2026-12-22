@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -175,7 +176,18 @@ class AndroidTouchOverlay final : public rex::ui::ImGuiDialog {
     auto* self = static_cast<AndroidTouchOverlay*>(userdata);
     switch (event->type) {
       case SDL_EVENT_FINGER_DOWN:
+        // "auto": the overlay comes back on a touch, whatever controller is built in.
+        self->last_input_.store(kInputTouch);
         self->OnFingerDown(event->tfinger.fingerID, event->tfinger.x, event->tfinger.y);
+        break;
+      case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+        self->last_input_.store(kInputGamepad);
+        break;
+      case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+        // A stick resting off-centre must not count; a real push or a trigger does.
+        if (event->gaxis.value > 16000 || event->gaxis.value < -16000) {
+          self->last_input_.store(kInputGamepad);
+        }
         break;
       case SDL_EVENT_FINGER_MOTION:
         self->OnFingerMotion(event->tfinger.fingerID, event->tfinger.x, event->tfinger.y);
@@ -203,7 +215,10 @@ class AndroidTouchOverlay final : public rex::ui::ImGuiDialog {
     if (mode == "on") {
       want = true;
     } else if (mode == "auto") {
-      want = !SDL_HasGamepad();
+      // Whichever was used last: a controller button hides it, a touch shows it.
+      // Before any input, it shows only if there is no controller.
+      const int last_input = last_input_.load();
+      want = last_input == kInputNone ? !SDL_HasGamepad() : last_input == kInputTouch;
     }
     if (want != visible_) {
       visible_ = want;
@@ -768,6 +783,8 @@ class AndroidTouchOverlay final : public rex::ui::ImGuiDialog {
   float screen_width_ = 0.0f;
   float screen_height_ = 0.0f;
   bool visible_ = false;
+  static constexpr int kInputNone = 0, kInputTouch = 1, kInputGamepad = 2;
+  std::atomic<int> last_input_{kInputNone};  // Set from the SDL event watch.
   bool look_zone_enabled_ = true;
   uint32_t layout_generation_ = UINT32_MAX;
   size_t move_control_index_ = SIZE_MAX;
