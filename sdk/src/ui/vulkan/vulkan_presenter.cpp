@@ -28,6 +28,22 @@
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/vulkan/util.h>
 
+namespace rex::ui::vulkan {
+// Where a frame's time goes in the presenter, logged every 5 s (the perf work of
+// the Android port): microseconds spent waiting for a swapchain image, in the
+// UI submit, in the present, and by the GPU command processor for the queue.
+struct PresentStats {
+  std::atomic<uint64_t> acquire_us{0}, submit_us{0}, present_us{0}, gpu_queue_wait_us{0}, frame_wait_us{0}, frames{0};
+  std::atomic<int64_t> last_log_us{0};
+};
+static PresentStats g_present_stats;
+static int64_t NowUs() {
+  return std::chrono::duration_cast<std::chrono::microseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+}  // namespace rex::ui::vulkan
+
 #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
 #include <ffx_api/ffx_api.h>
 #include <ffx_api/ffx_upscale.h>
@@ -1096,8 +1112,10 @@ bool VulkanPresenter::RefreshGuestOutputImpl(
   {
     VulkanSubmissionTracker::FenceAcquisition fence_acqusition(
         guest_output_image_refresher_submission_tracker_.AcquireFenceToAdvanceSubmission());
+    const int64_t queue_wait_start_us = NowUs();
     const VulkanDevice::Queue::Acquisition queue_acquisition =
         vulkan_device_->AcquireQueue(vulkan_device_->queue_family_graphics_compute(), 0);
+    g_present_stats.gpu_queue_wait_us += NowUs() - queue_wait_start_us;
     if (dfn.vkQueueSubmit(queue_acquisition.queue(), 0, nullptr, fence_acqusition.fence()) !=
         VK_SUCCESS) {
       fence_acqusition.SubmissionSucceededSignalFailed();
@@ -1570,9 +1588,11 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
 
   VkSemaphore acquire_semaphore = paint_submission.acquire_semaphore();
   uint32_t swapchain_image_index;
+  const int64_t acquire_start_us = NowUs();
   VkResult acquire_result =
       dfn.vkAcquireNextImageKHR(device, paint_context_.swapchain, UINT64_MAX, acquire_semaphore,
                                 VK_NULL_HANDLE, &swapchain_image_index);
+  g_present_stats.acquire_us += NowUs() - acquire_start_us;
   switch (acquire_result) {
     case VK_SUCCESS:
     case VK_SUBOPTIMAL_KHR:
@@ -2200,6 +2220,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
       ui_fence_acquisition = ui_submission_tracker_.AcquireFenceToAdvanceSubmission();
     }
     VkResult submit_result;
+    const int64_t submit_start_us = NowUs();
     {
       const VulkanDevice::Queue::Acquisition queue_acquisition =
           vulkan_device_->AcquireQueue(vulkan_device_->queue_family_graphics_compute(), 0);
@@ -2212,6 +2233,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
         }
       }
     }
+    g_present_stats.submit_us += NowUs() - submit_start_us;
     if (submit_result != VK_SUCCESS) {
       REXLOG_ERROR("VulkanPresenter: Failed to submit command buffers");
       fence_acqusition.SubmissionFailedOrDropped();
@@ -2242,10 +2264,35 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   present_info.pImageIndices = &swapchain_image_index;
   present_info.pResults = nullptr;
   VkResult present_result;
+  const int64_t present_start_us = NowUs();
   {
     const VulkanDevice::Queue::Acquisition queue_acquisition =
-        vulkan_device_->AcquireQueue(paint_context_.present_queue_family, 0);
+        vulkan_device_->AcquireQueue(
+            paint_context_.present_queue_family,
+            vulkan_device_->queue_families()[paint_context_.present_queue_family].queues.size() > 1
+                ? 1
+                : 0);
     present_result = dfn.vkQueuePresentKHR(queue_acquisition.queue(), &present_info);
+  }
+  {
+    const int64_t now_us = NowUs();
+    g_present_stats.present_us += now_us - present_start_us;
+    g_present_stats.frames++;
+    int64_t last_us = g_present_stats.last_log_us.load();
+    if (last_us == 0) {
+      g_present_stats.last_log_us = now_us;
+    } else if (now_us - last_us >= 5000000 &&
+               g_present_stats.last_log_us.compare_exchange_strong(last_us, now_us)) {
+      const uint64_t frames = std::max<uint64_t>(g_present_stats.frames.exchange(0), 1);
+      REXLOG_INFO(
+          "presenter (per paint, ms): acquire {:.2f}, ui submit {:.2f}, present {:.2f}; "
+          "gpu thread queue wait {:.2f}, frame fence {:.2f}; {} paints",
+          g_present_stats.acquire_us.exchange(0) / 1000.0 / frames,
+          g_present_stats.submit_us.exchange(0) / 1000.0 / frames,
+          g_present_stats.present_us.exchange(0) / 1000.0 / frames,
+          g_present_stats.gpu_queue_wait_us.exchange(0) / 1000.0 / frames,
+          g_present_stats.frame_wait_us.exchange(0) / 1000.0 / frames, frames);
+    }
   }
   switch (present_result) {
     case VK_SUCCESS:

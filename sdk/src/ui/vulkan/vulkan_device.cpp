@@ -485,6 +485,18 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
         size_t(1), device->queue_families_[device->queue_family_sparse_binding_].queues.size()));
   }
 
+  // A second queue for presentation, where the driver has one: vkQueuePresentKHR
+  // may block for a whole frame on a phone's window system, and the queue is
+  // locked meanwhile, which would stall the GPU command processor's submits.
+  {
+    const uint32_t graphics_family = device->queue_family_graphics_compute_;
+    REXLOG_INFO("Vulkan queue family {} has {} queue(s)", graphics_family,
+                queue_families[graphics_family].queueCount);
+    if (with_swapchain && queue_families[graphics_family].queueCount >= 2) {
+      device->queue_families_[graphics_family].queues.resize(2);
+    }
+  }
+
   size_t max_enabled_queues_per_family = 0;
   for (const QueueFamily& queue_family : device->queue_families_) {
     max_enabled_queues_per_family =

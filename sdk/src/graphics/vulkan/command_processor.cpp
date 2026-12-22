@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <chrono>
 #include <atomic>
 #include <unordered_map>
 #include <array>
@@ -5492,9 +5493,27 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
     }
     VkResult submit_result;
     {
+      const auto wait_start = std::chrono::steady_clock::now();
       ui::vulkan::VulkanDevice::Queue::Acquisition queue_acquisition =
           vulkan_device->AcquireQueue(vulkan_device->queue_family_graphics_compute(), 0);
+      const auto locked = std::chrono::steady_clock::now();
       submit_result = dfn.vkQueueSubmit(queue_acquisition.queue(), 1, &submit_info, fence);
+      const auto done = std::chrono::steady_clock::now();
+      // Perf diagnostics of the Android port: how long a frame's submit waits
+      // for the queue (held by the presenter) and how long the driver call takes.
+      static double wait_ms = 0, submit_ms = 0;
+      static uint32_t submits = 0;
+      static auto last_log = done;
+      wait_ms += std::chrono::duration<double, std::milli>(locked - wait_start).count();
+      submit_ms += std::chrono::duration<double, std::milli>(done - locked).count();
+      ++submits;
+      if (done - last_log >= std::chrono::seconds(5)) {
+        REXGPU_INFO("submits: {} in 5 s, queue wait {:.2f} ms, vkQueueSubmit {:.2f} ms (averages)",
+                    submits, wait_ms / submits, submit_ms / submits);
+        wait_ms = submit_ms = 0;
+        submits = 0;
+        last_log = done;
+      }
     }
     if (submit_result != VK_SUCCESS) {
       REXGPU_ERROR("Failed to submit a Vulkan command buffer");
