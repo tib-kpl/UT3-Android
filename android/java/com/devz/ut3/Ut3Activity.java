@@ -35,6 +35,10 @@ public class Ut3Activity extends SDLActivity implements Ut3SettingsPanel.Host {
     private GameMenuShortcut shortcut;
     private Ut3SettingsPanel panel;
     private TextView gear;
+    private FpsOverlay fpsOverlay;
+
+    /** Rate the game's frames are being presented at, measured by the GPU plugin (librexgpu-xenos). */
+    static native float nativeGetFps();
 
     @Override
     protected String[] getLibraries() {
@@ -75,6 +79,7 @@ public class Ut3Activity extends SDLActivity implements Ut3SettingsPanel.Host {
 
         shortcut = new GameMenuShortcut(this::openMenu, this::superDispatch);
         addGear();
+        addFpsOverlay();
         handler.postDelayed(this::bootSucceeded, BOOT_OK_DELAY_MS);
     }
 
@@ -121,6 +126,23 @@ public class Ut3Activity extends SDLActivity implements Ut3SettingsPanel.Host {
                 gear.postDelayed(this, 750);
             }
         });
+    }
+
+    /** The frame-rate readout; the menu turns it on and off, and it is dragged to where it suits. */
+    private void addFpsOverlay() {
+        if (mLayout == null) {
+            return;
+        }
+        fpsOverlay = new FpsOverlay(this);
+        mLayout.addView(fpsOverlay, new RelativeLayout.LayoutParams(
+                RelativeLayout.LayoutParams.WRAP_CONTENT, RelativeLayout.LayoutParams.WRAP_CONTENT));
+    }
+
+    @Override
+    public void fpsOverlayChanged() {
+        if (fpsOverlay != null) {
+            fpsOverlay.reload();
+        }
     }
 
     private static boolean isController(InputDevice device) {

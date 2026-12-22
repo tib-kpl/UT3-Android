@@ -17,6 +17,7 @@
 
 #include <fmt/format.h>
 
+#include <atomic>
 #include <chrono>
 
 #include <rex/platform.h>
@@ -1123,7 +1124,40 @@ int32_t CommandProcessor::AdaptFramerateLimit(int32_t limit, uint64_t now, uint6
   return a.lowered ? fallback : limit;
 }
 
+// Swap rate over the last half second or so, for the on-screen FPS counter
+// (the Android app reads it through nativeGetFps).
+static std::atomic<float> g_swap_fps{0.0f};
+
+static void MeasureSwapRate() {
+  static uint64_t window_start = 0;
+  static uint32_t window_frames = 0;
+  static uint64_t log_start = 0;
+  static uint32_t log_frames = 0;
+  const uint64_t frequency = rex::chrono::Clock::QueryHostTickFrequency();
+  const uint64_t now = rex::chrono::Clock::QueryHostTickCount();
+  if (!window_start || now - window_start > frequency * 2) {
+    // First swap, or a pause (a load, the menu): start over.
+    window_start = log_start = now;
+    window_frames = log_frames = 0;
+    return;
+  }
+  ++window_frames;
+  ++log_frames;
+  if (now - window_start >= frequency / 2) {
+    g_swap_fps.store(float(double(window_frames) * double(frequency) / double(now - window_start)),
+                     std::memory_order_relaxed);
+    window_start = now;
+    window_frames = 0;
+  }
+  if (now - log_start >= frequency * 5) {
+    REXGPU_INFO("swap rate: {:.1f} fps", double(log_frames) * double(frequency) / double(now - log_start));
+    log_start = now;
+    log_frames = 0;
+  }
+}
+
 void CommandProcessor::ThrottlePresentation() {
+  MeasureSwapRate();
   int32_t limit = REXCVAR_GET(framerate_limit);
   if (limit <= 0) {
     last_swap_host_ticks_ = 0;
@@ -1816,3 +1850,11 @@ bool CommandProcessor::ExecutePacketType3_VIZ_QUERY(memory::RingBuffer* reader, 
 }
 
 }  // namespace rex::graphics
+
+#if defined(__ANDROID__)
+// Ut3Activity.nativeGetFps(): the rate the game's frames are being presented.
+extern "C" __attribute__((visibility("default"))) float Java_com_devz_ut3_Ut3Activity_nativeGetFps(
+    void* /*env*/, void* /*clazz*/) {
+  return rex::graphics::g_swap_fps.load(std::memory_order_relaxed);
+}
+#endif

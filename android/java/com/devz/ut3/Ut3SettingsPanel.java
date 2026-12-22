@@ -3,6 +3,7 @@ package com.devz.ut3;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ContextWrapper;
+import android.content.SharedPreferences;
 import android.text.InputFilter;
 import android.view.WindowManager;
 import android.widget.EditText;
@@ -21,6 +22,9 @@ final class Ut3SettingsPanel extends ContextWrapper {
     interface Host {
         /** Opens the file picker for a driver zip; the result comes back to {@link #driverImported}. */
         void pickDriver();
+
+        /** The FPS counter's on/off state or place changed: show it as it now is. */
+        void fpsOverlayChanged();
 
         /** Restarts the app in a new process; manage opens the launcher's install screen. */
         void restart(boolean manage);
@@ -98,6 +102,20 @@ final class Ut3SettingsPanel extends ContextWrapper {
     }
 
     private void display() {
+        menu.section(text("Compteur de FPS", "FPS counter"));
+        SharedPreferences prefs = getSharedPreferences(GameFiles.PREFS, MODE_PRIVATE);
+        menu.choice(text("Afficher le compteur", "Show the counter"),
+                new String[]{text("Non", "Off"), text("Oui", "On")},
+                prefs.getBoolean(FpsOverlay.PREF_ENABLED, false) ? 1 : 0, 0, index -> {
+                    prefs.edit().putBoolean(FpsOverlay.PREF_ENABLED, index == 1).apply();
+                    host.fpsOverlayChanged();
+                });
+        menu.button(text("Remettre le compteur en haut au centre", "Put the counter back at the top centre"), () -> {
+            FpsOverlay.resetPlace(prefs);
+            host.fpsOverlayChanged();
+        });
+        menu.note(text("Fermez ce menu puis faites glisser le compteur avec le doigt pour le deplacer. Effet immediat.",
+                "Close this menu, then drag the counter with a finger to move it. Applies at once."));
         menu.section(text("Fluidite", "Smoothness"));
         menu.choice(text("Cadence", "Frame rate"),
                 new String[]{text("60 images/s", "60 FPS"), text("30 images/s (comme la console)", "30 FPS (like the console)")},
