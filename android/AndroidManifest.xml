@@ -60,5 +60,7 @@
             android:preferMinimalPostProcessing="true"
             android:resizeableActivity="false"
             android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density" />
+            <!-- Lets `adb shell simpleperf` profile the game on a release build. -->
+        <profileable android:shell="true" />
     </application>
 </manifest>
