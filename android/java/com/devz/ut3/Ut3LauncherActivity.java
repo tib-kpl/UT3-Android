@@ -99,8 +99,15 @@ public class Ut3LauncherActivity extends Activity {
                 .getBoolean(PREF_BOOT_PENDING, false);
         if (failedBoot) {
             getSharedPreferences(GameFiles.PREFS, MODE_PRIVATE).edit().remove(PREF_BOOT_PENDING).apply();
-            bootMessage = tr("The last start did not get going. If you imported a Vulkan driver, go back to the phone's own.",
-                    "Le dernier lancement n'a pas abouti. Si vous avez importe un pilote Vulkan, revenez a celui du telephone.");
+            if (DriverManager.activeName(this) != null) {
+                bootMessage = tr("The last start did not get going. If you imported a Vulkan driver, go back to the phone's own.",
+                        "Le dernier lancement n'a pas abouti. Si vous avez importe un pilote Vulkan, revenez a celui du telephone.");
+            } else {
+                // Only an imported driver can keep the game from starting: with the
+                // phone's own, a game closed in its first seconds is no reason to
+                // bring up the install screen.
+                failedBoot = false;
+            }
         }
         if (manage || failedBoot) {
             refresh();
