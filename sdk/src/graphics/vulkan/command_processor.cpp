@@ -61,7 +61,8 @@ REXCVAR_DEFINE_BOOL(vulkan_stream_replay, false, "GPU/Vulkan",
 REXCVAR_DEFINE_INT32(perf_skip_draws, 0, "GPU/Vulkan",
                      "Perf experiment: drop host draws to see what they cost. 1 = all, 2 = those "
                      "without a pixel shader or writing no color (depth-only), 3 = those with "
-                     "color output, 4 = color draws limited to one pixel.")
+                     "color output, 4 = color draws limited to one pixel, 5 = draws of more than 2000 vertices, "
+                     "6 = the others.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(vulkan_batch_dirty_uploads, false, "GPU/Vulkan",
@@ -4203,7 +4204,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // Draw.
   if (const int32_t skip_mode = REXCVAR_GET(perf_skip_draws);
       skip_mode == 1 || (skip_mode == 2 && (!pixel_shader || !normalized_color_mask)) ||
-      (skip_mode == 3 && pixel_shader && normalized_color_mask)) {
+      (skip_mode == 3 && pixel_shader && normalized_color_mask) ||
+      (skip_mode == 5 && primitive_processing_result.host_draw_vertex_count > 2000) ||
+      (skip_mode == 6 && primitive_processing_result.host_draw_vertex_count <= 2000)) {
     // Skipped for the experiment.
   } else if (primitive_processing_result.index_buffer_type ==
                  PrimitiveProcessor::ProcessedIndexBufferType::kNone ||
