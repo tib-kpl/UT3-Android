@@ -3,6 +3,7 @@ package com.devz.ut3;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
+import android.net.wifi.WifiManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -36,6 +37,7 @@ public class Ut3Activity extends SDLActivity implements Ut3SettingsPanel.Host {
     private Ut3SettingsPanel panel;
     private TextView gear;
     private FpsOverlay fpsOverlay;
+    private WifiManager.MulticastLock multicastLock;
 
     /** Rate the game's frames are being presented at, measured by the GPU plugin (librexgpu-xenos). */
     static native float nativeGetFps();
@@ -80,6 +82,16 @@ public class Ut3Activity extends SDLActivity implements Ut3SettingsPanel.Host {
         shortcut = new GameMenuShortcut(this::openMenu, this::superDispatch);
         addGear();
         addFpsOverlay();
+        // System link finds games by UDP broadcast: some Wi-Fi chips drop those unless asked.
+        try {
+            WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+            if (wifi != null) {
+                multicastLock = wifi.createMulticastLock("ut3-system-link");
+                multicastLock.setReferenceCounted(false);
+                multicastLock.acquire();
+            }
+        } catch (RuntimeException ignored) {
+        }
         handler.postDelayed(this::bootSucceeded, BOOT_OK_DELAY_MS);
     }
 
@@ -136,6 +148,14 @@ public class Ut3Activity extends SDLActivity implements Ut3SettingsPanel.Host {
         fpsOverlay = new FpsOverlay(this);
         mLayout.addView(fpsOverlay, new RelativeLayout.LayoutParams(
                 RelativeLayout.LayoutParams.WRAP_CONTENT, RelativeLayout.LayoutParams.WRAP_CONTENT));
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (multicastLock != null && multicastLock.isHeld()) {
+            multicastLock.release();
+        }
+        super.onDestroy();
     }
 
     @Override

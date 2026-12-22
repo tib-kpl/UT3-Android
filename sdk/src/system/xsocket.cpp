@@ -33,6 +33,38 @@
 
 namespace rex::system {
 
+#if !REX_PLATFORM_WIN32
+namespace {
+// The game speaks Winsock: its socket levels and option numbers are not Linux's.
+bool TranslateSocketOption(uint32_t level, uint32_t name, int* native_level, int* native_name,
+                           bool* is_timeout) {
+  *is_timeout = false;
+  if (level == 0xFFFF) {
+    *native_level = SOL_SOCKET;
+    switch (name) {
+      case 0x0004: *native_name = SO_REUSEADDR; return true;
+      case 0x0008: *native_name = SO_KEEPALIVE; return true;
+      case 0x0020: *native_name = SO_BROADCAST; return true;
+      case 0x0080: *native_name = SO_LINGER; return true;
+      case 0x1001: *native_name = SO_SNDBUF; return true;
+      case 0x1002: *native_name = SO_RCVBUF; return true;
+      case 0x1005: *native_name = SO_SNDTIMEO; *is_timeout = true; return true;
+      case 0x1006: *native_name = SO_RCVTIMEO; *is_timeout = true; return true;
+      case 0x1007: *native_name = SO_ERROR; return true;
+      case 0x1008: *native_name = SO_TYPE; return true;
+      default: return false;
+    }
+  }
+  if (level == 6 /*IPPROTO_TCP*/ && name == 1 /*TCP_NODELAY*/) {
+    *native_level = IPPROTO_TCP;
+    *native_name = 1;
+    return true;
+  }
+  return false;
+}
+}  // namespace
+#endif
+
 XSocket::XSocket(KernelState* kernel_state) : XObject(kernel_state, kObjectType) {}
 
 XSocket::XSocket(KernelState* kernel_state, uint64_t native_handle)
@@ -76,7 +108,29 @@ X_STATUS XSocket::SetOption(uint32_t level, uint32_t optname, void* optval_ptr, 
     return X_STATUS_SUCCESS;
   }
 
+#if REX_PLATFORM_WIN32
   int ret = setsockopt(native_handle_, level, optname, (char*)optval_ptr, optlen);
+#else
+  int native_level = 0, native_name = 0;
+  bool is_timeout = false;
+  if (!TranslateSocketOption(level, optname, &native_level, &native_name, &is_timeout)) {
+    // An option this host has no equivalent of: accept it, the game only tunes.
+    return X_STATUS_SUCCESS;
+  }
+  int ret;
+  if (is_timeout && optlen >= 4) {
+    // Winsock: milliseconds in a big-endian DWORD; here a timeval.
+    const uint32_t ms = rex::byte_swap(*reinterpret_cast<uint32_t*>(optval_ptr));
+    timeval tv = {static_cast<time_t>(ms / 1000), static_cast<suseconds_t>((ms % 1000) * 1000)};
+    ret = setsockopt(native_handle_, native_level, native_name, &tv, sizeof(tv));
+  } else if (optlen == 4) {
+    // Integer options are big-endian in guest memory.
+    int value = static_cast<int>(rex::byte_swap(*reinterpret_cast<uint32_t*>(optval_ptr)));
+    ret = setsockopt(native_handle_, native_level, native_name, &value, sizeof(value));
+  } else {
+    ret = setsockopt(native_handle_, native_level, native_name, optval_ptr, optlen);
+  }
+#endif
   if (ret < 0) {
     // TODO: WSAGetLastError()
     return X_STATUS_UNSUCCESSFUL;
@@ -88,6 +142,44 @@ X_STATUS XSocket::SetOption(uint32_t level, uint32_t optname, void* optval_ptr, 
   }
 
   return X_STATUS_SUCCESS;
+}
+
+int XSocket::GetOption(uint32_t level, uint32_t optname, uint8_t* optval_ptr, uint32_t* optlen) {
+#if REX_PLATFORM_WIN32
+  int len = static_cast<int>(*optlen);
+  int ret = getsockopt(native_handle_, level, optname, reinterpret_cast<char*>(optval_ptr), &len);
+  *optlen = len;
+  return ret;
+#else
+  int native_level = 0, native_name = 0;
+  bool is_timeout = false;
+  if (!TranslateSocketOption(level, optname, &native_level, &native_name, &is_timeout) ||
+      is_timeout || *optlen < 4) {
+    return -1;
+  }
+  int value = 0;
+  socklen_t len = sizeof(value);
+  int ret = getsockopt(native_handle_, native_level, native_name, &value, &len);
+  if (ret == 0) {
+    *reinterpret_cast<uint32_t*>(optval_ptr) = rex::byte_swap(static_cast<uint32_t>(value));
+    *optlen = 4;
+  }
+  return ret;
+#endif
+}
+
+int XSocket::GetName(N_XSOCKADDR_IN* out) {
+  sockaddr_in native = {};
+  socklen_t len = sizeof(native);
+  int ret = getsockname(native_handle_, reinterpret_cast<sockaddr*>(&native), &len);
+  if (ret == 0) {
+    out->sin_family = native.sin_family;
+    // Network order already: keep the bytes.
+    std::memcpy(&out->sin_port, &native.sin_port, 2);
+    std::memcpy(&out->sin_addr, &native.sin_addr.s_addr, 4);
+    std::memset(out->x_sin_zero, 0, sizeof(out->x_sin_zero));
+  }
+  return ret;
 }
 
 X_STATUS XSocket::IOControl(uint32_t cmd, uint8_t* arg_ptr) {
@@ -221,15 +313,16 @@ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_
   }
   */
 
-  sockaddr_in nto;
+  // N_XSOCKADDR_IN keeps the port and address as the bytes the game wrote, which is
+  // network order: the same bytes the host expects.
+  sockaddr_in nto = {};
+  static_assert(sizeof(N_XSOCKADDR_IN) == sizeof(sockaddr_in), "sockaddr layouts differ");
   if (to) {
-    nto.sin_addr.s_addr = to->sin_addr;
-    nto.sin_family = to->sin_family;
-    nto.sin_port = to->sin_port;
+    std::memcpy(&nto, to, sizeof(nto));
   }
 
   return sendto(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags,
-                to ? (sockaddr*)&nto : nullptr, to_len);
+                to ? (sockaddr*)&nto : nullptr, to ? sizeof(nto) : 0);
 }
 
 bool XSocket::QueuePacket(uint32_t src_ip, uint16_t src_port, const uint8_t* buf, size_t len) {

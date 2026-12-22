@@ -42,6 +42,10 @@
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <sys/socket.h>
+#if !REX_PLATFORM_MAC
+#include <ifaddrs.h>
+#include <net/if.h>
+#endif
 #endif
 
 namespace rex {
@@ -178,6 +182,49 @@ struct XNetStartupParams {
 };
 
 XNetStartupParams xnet_startup_params = {};
+
+// The host's IPv4 address on its network (Wi-Fi or Ethernet), in network byte order, or
+// 0 when it has none. Loopback does not count: the game takes it for no network.
+uint32_t LocalIPv4() {
+#if REX_PLATFORM_LINUX && !REX_PLATFORM_MAC
+  ifaddrs* list = nullptr;
+  if (getifaddrs(&list) != 0) {
+    return 0;
+  }
+  uint32_t found = 0;
+  for (ifaddrs* it = list; it; it = it->ifa_next) {
+    if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET) {
+      continue;
+    }
+    if (!(it->ifa_flags & IFF_UP) || !(it->ifa_flags & IFF_RUNNING) ||
+        (it->ifa_flags & IFF_LOOPBACK)) {
+      continue;
+    }
+    const uint32_t address = reinterpret_cast<sockaddr_in*>(it->ifa_addr)->sin_addr.s_addr;
+    // Mobile data ("rmnet") is no LAN: prefer a private address when there are several.
+    const uint8_t first = uint8_t(address & 0xFF), second = uint8_t((address >> 8) & 0xFF);
+    const bool is_private = first == 10 || (first == 192 && second == 168) ||
+                            (first == 172 && second >= 16 && second < 32);
+    if (!found || is_private) {
+      found = address;
+      if (is_private) {
+        break;
+      }
+    }
+  }
+  freeifaddrs(list);
+  return found;
+#else
+  return htonl(INADDR_LOOPBACK);
+#endif
+}
+
+// A MAC address for the host, derived from its IP (the console's own is not known).
+void LocalMac(uint32_t ip, uint8_t mac[6]) {
+  mac[0] = 0x02;
+  mac[1] = 0x00;
+  std::memcpy(mac + 2, &ip, 4);
+}
 
 u32 NetDll_XNetStartup_entry(u32 caller, ppc_ptr_t<XNetStartupParams> params) {
   if (params) {
@@ -433,8 +480,9 @@ struct XnAddrStatus {
 };
 
 u32 NetDll_XNetGetTitleXnAddr_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr) {
-  // Just return a loopback address atm.
-  addr_ptr->ina.s_addr = htonl(INADDR_LOOPBACK);
+  // The host's real address, so system link works over the local network.
+  const uint32_t ip = LocalIPv4();
+  addr_ptr->ina.s_addr = ip;
   addr_ptr->inaOnline.s_addr = 0;
   addr_ptr->wPortOnline = 0;
 
@@ -446,11 +494,14 @@ u32 NetDll_XNetGetTitleXnAddr_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr) {
   // traces of what it's doing which match the game code.
   // "Mac address is a poor solution because you can't have multiple connections
   // from the same system"
-  std::memset(addr_ptr->abEnet, 0xCC, 6);
+  LocalMac(ip, addr_ptr->abEnet);
 
   std::memset(addr_ptr->abOnline, 0, 20);
 
-  return XnAddrStatus::XNET_GET_XNADDR_STATIC;
+  if (!ip) {
+    return XnAddrStatus::XNET_GET_XNADDR_ETHERNET;
+  }
+  return XnAddrStatus::XNET_GET_XNADDR_DHCP | XnAddrStatus::XNET_GET_XNADDR_GATEWAY;
 }
 
 u32 NetDll_XNetGetDebugXnAddr_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr) {
@@ -467,26 +518,45 @@ u32 NetDll_XNetXnAddrToMachineId_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr, m
 
 void NetDll_XNetInAddrToString_entry(u32 caller, u32 in_addr, mapped_string string_out,
                                      u32 string_size) {
-  rex::string::copy_truncating(string_out, "666.666.666.666", string_size);
+  char text[16] = {};
+  const uint8_t* b = reinterpret_cast<const uint8_t*>(&in_addr);
+  // in_addr is the guest's register value: the address in network order, big-endian read.
+  std::snprintf(text, sizeof(text), "%u.%u.%u.%u", (in_addr >> 24) & 0xFF, (in_addr >> 16) & 0xFF,
+                (in_addr >> 8) & 0xFF, in_addr & 0xFF);
+  (void)b;
+  rex::string::copy_truncating(string_out, text, string_size);
 }
 
 // This converts a XNet address to an IN_ADDR. The IN_ADDR is used for
 // subsequent socket calls (like a handle to a XNet address)
 u32 NetDll_XNetXnAddrToInAddr_entry(u32 caller, ppc_ptr_t<XNADDR> xn_addr, mapped_void xid,
                                     mapped_void in_addr) {
-  return 1;
+  // On a local network the XNADDR carries the peer's plain IP: that is its IN_ADDR.
+  if (!xn_addr || !in_addr) {
+    return 0x2726;  // WSAEINVAL
+  }
+  std::memcpy(in_addr, &xn_addr->ina, 4);
+  return 0;
 }
 
 // Does the reverse of the above.
 // FIXME: Arguments may not be correct.
 u32 NetDll_XNetInAddrToXnAddr_entry(u32 caller, mapped_void in_addr, ppc_ptr_t<XNADDR> xn_addr,
                                     mapped_void xid) {
-  return 1;
+  if (!xn_addr || !in_addr) {
+    return 0x2726;  // WSAEINVAL
+  }
+  xn_addr.Zero();
+  uint32_t ip;
+  std::memcpy(&ip, in_addr, 4);
+  std::memcpy(&xn_addr->ina, &ip, 4);
+  LocalMac(ip, xn_addr->abEnet);
+  return 0;
 }
 
 // Reserves a port for use by system link
 u32 NetDll_XNetSetSystemLinkPort_entry(u32 caller, u32 port) {
-  return 1;
+  return 0;
 }
 
 struct XEthernetStatus {
@@ -498,7 +568,13 @@ struct XEthernetStatus {
 };
 
 u32 NetDll_XNetGetEthernetLinkStatus_entry(u32 caller) {
-  return 0;
+  // "No network connection detected" comes from here: report a live 100 Mbps link
+  // while the host has an address on a network.
+  if (!LocalIPv4()) {
+    return 0;
+  }
+  return XEthernetStatus::XNET_ETHERNET_LINK_ACTIVE | XEthernetStatus::XNET_ETHERNET_LINK_100MBPS |
+         XEthernetStatus::XNET_ETHERNET_LINK_FULL_DUPLEX;
 }
 
 u32 NetDll_XNetDnsLookup_entry(u32 caller, mapped_string host, u32 event_handle, mapped_u32 pdns) {
@@ -886,6 +962,48 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
   return ret;
 }
 
+i32 NetDll_getsockname_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> name,
+                             mapped_u32 namelen_ptr) {
+  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
+  if (!socket) {
+    XThread::SetLastError(0x2736);  // WSAENOTSOCK
+    return -1;
+  }
+  N_XSOCKADDR_IN native;
+  if (socket->GetName(&native) != 0) {
+    XThread::SetLastError(0x2736);
+    return -1;
+  }
+  if (name) {
+    name->sin_family = native.sin_family;
+    name->sin_port = native.sin_port;
+    name->sin_addr = native.sin_addr;
+    std::memset(name->x_sin_zero, 0, sizeof(name->x_sin_zero));
+  }
+  if (namelen_ptr) {
+    *namelen_ptr = 16;
+  }
+  return 0;
+}
+
+i32 NetDll_getsockopt_entry(u32 caller, u32 socket_handle, u32 level, u32 optname,
+                            mapped_void optval_ptr, mapped_u32 optlen_ptr) {
+  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
+  if (!socket) {
+    XThread::SetLastError(0x2736);  // WSAENOTSOCK
+    return -1;
+  }
+  uint32_t length = optlen_ptr ? optlen_ptr.value() : 0;
+  if (socket->GetOption(level, optname, optval_ptr, &length) != 0) {
+    XThread::SetLastError(0x2726);  // WSAEINVAL
+    return -1;
+  }
+  if (optlen_ptr) {
+    *optlen_ptr = length;
+  }
+  return 0;
+}
+
 u32 NetDll_send_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 buf_len, u32 flags) {
   auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
   if (!socket) {
@@ -1089,5 +1207,5 @@ REX_EXPORT_STUB(__imp__NetDll_XnpToolSetCallbacks);
 REX_EXPORT_STUB(__imp__NetDll_XnpUnregisterKeyForCallerType);
 REX_EXPORT_STUB(__imp__NetDll_XnpUpdateConfigParams);
 REX_EXPORT_STUB(__imp__NetDll_getpeername);
-REX_EXPORT_STUB(__imp__NetDll_getsockname);
-REX_EXPORT_STUB(__imp__NetDll_getsockopt);
+REX_EXPORT(__imp__NetDll_getsockname, rex::kernel::xam::NetDll_getsockname_entry)
+REX_EXPORT(__imp__NetDll_getsockopt, rex::kernel::xam::NetDll_getsockopt_entry)
