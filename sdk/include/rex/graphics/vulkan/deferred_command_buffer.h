@@ -38,6 +38,14 @@ class DeferredCommandBuffer {
   // the render area per pass.
   void TightenRenderAreas();
   void Execute(VkCommandBuffer command_buffer);
+  // Replays a stream taken with TakeStream (on any thread: the stream is
+  // self-contained, and a command buffer only needs one thread at a time).
+  void ExecuteStream(const std::vector<uintmax_t>& command_stream,
+                     VkCommandBuffer command_buffer) const;
+  // Moves what has been recorded so far into `out` (whose old content is
+  // dropped, and whose capacity is reused for further recording).
+  void TakeStream(std::vector<uintmax_t>& out);
+  size_t stream_size_bytes() const { return command_stream_.size() * sizeof(uintmax_t); }
 
   // render_pass_begin->pNext of all barriers must be null.
   void CmdVkBeginRenderPass(const VkRenderPassBeginInfo* render_pass_begin,

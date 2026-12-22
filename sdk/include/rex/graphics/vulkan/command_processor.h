@@ -12,12 +12,15 @@
 
 #include <array>
 #include <climits>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -556,6 +559,36 @@ class VulkanCommandProcessor : public CommandProcessor {
   std::vector<CommandBuffer> command_buffers_writable_;
   std::deque<std::pair<uint64_t, CommandBuffer>> command_buffers_submitted_;
   DeferredCommandBuffer deferred_command_buffer_;
+
+  // The deferred commands are replayed into the driver by a thread of their
+  // own while the guest keeps recording: the processor hands over chunks of the
+  // deferred stream, and only waits for the last one when the submission ends.
+  // The submission is [uploads command buffer, main command buffer].
+  struct ReplayJob {
+    enum class Type { kBegin, kChunk, kEnd };
+    Type type = Type::kChunk;
+    CommandBuffer command_buffer = {};
+    std::vector<uintmax_t> stream;
+  };
+  bool BeginReplay();
+  void ReplayThreadMain();
+  void ReplayPost(ReplayJob&& job);
+  void ReplayFlushChunk(bool force);
+  void ReplayWaitIdle();
+  void ReplayShutdown();
+  bool CreateCommandBuffer(CommandBuffer& command_buffer_out);
+  std::thread replay_thread_;
+  std::mutex replay_mutex_;
+  std::condition_variable replay_wake_cv_;
+  std::condition_variable replay_idle_cv_;
+  std::deque<ReplayJob> replay_jobs_;
+  std::vector<std::vector<uintmax_t>> replay_free_streams_;
+  bool replay_busy_ = false;
+  bool replay_stop_ = false;
+  bool replay_failed_ = false;
+  bool replay_open_ = false;
+  CommandBuffer current_main_command_buffer_ = {};
+  CommandBuffer current_uploads_command_buffer_ = {};
 
   std::vector<VkSparseMemoryBind> sparse_memory_binds_;
   std::vector<SparseBufferBind> sparse_buffer_binds_;
