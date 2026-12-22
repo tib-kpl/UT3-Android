@@ -53,6 +53,17 @@
 
 REXCVAR_DECLARE(int32_t, readback_resolve_max_kb);
 
+REXCVAR_DEFINE_BOOL(vulkan_stream_replay, false, "GPU/Vulkan",
+                    "Replay the recorded commands into the driver on a thread of their own while "
+                    "the guest keeps drawing, instead of all at the end of the submission.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_INT32(perf_skip_draws, 0, "GPU/Vulkan",
+                     "Perf experiment: drop host draws to see what they cost. 1 = all, 2 = those "
+                     "without a pixel shader or writing no color (depth-only), 3 = those with "
+                     "color output, 4 = color draws limited to one pixel.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(vulkan_batch_dirty_uploads, false, "GPU/Vulkan",
                     "Upload guest pages the CPU rewrote in one batch when a frame begins, "
                     "instead of from the draw that needs them. Each mid-pass upload "
@@ -84,6 +95,8 @@ REXCVAR_DEFINE_BOOL(vulkan_dynamic_rendering, true, "GPU/Vulkan",
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::graphics::vulkan {
+
+REXCVAR_DECLARE(bool, vulkan_tight_render_area);
 
 namespace {
 
@@ -2077,7 +2090,16 @@ void VulkanCommandProcessor::ShutdownContext() {
   sparse_buffer_binds_.clear();
   sparse_memory_binds_.clear();
 
+  ReplayShutdown();
   deferred_command_buffer_.Reset();
+  for (const CommandBuffer& command_buffer :
+       {current_main_command_buffer_, current_uploads_command_buffer_}) {
+    if (command_buffer.pool != VK_NULL_HANDLE) {
+      dfn.vkDestroyCommandPool(device, command_buffer.pool, nullptr);
+    }
+  }
+  current_main_command_buffer_ = {};
+  current_uploads_command_buffer_ = {};
   for (const auto& command_buffer_pair : command_buffers_submitted_) {
     dfn.vkDestroyCommandPool(device, command_buffer_pair.second.pool, nullptr);
   }
@@ -3610,6 +3632,7 @@ Shader* VulkanCommandProcessor::LoadShader(xenos::ShaderType shader_type, uint32
 bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
                                        IndexBufferInfo* index_buffer_info,
                                        bool major_mode_explicit) {
+  ReplayFlushChunk(false);
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -4170,10 +4193,21 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       render_target_cache_->last_update_render_pass(),
       render_target_cache_->last_update_framebuffer());
 
+  if (REXCVAR_GET(perf_skip_draws) == 4 && pixel_shader && normalized_color_mask) {
+    // Experiment: keep the draw but shade a single pixel.
+    const VkRect2D one_pixel = {{0, 0}, {1, 1}};
+    deferred_command_buffer_.CmdVkSetScissor(0, 1, &one_pixel);
+    dynamic_scissor_update_needed_ = true;
+  }
+
   // Draw.
-  if (primitive_processing_result.index_buffer_type ==
-          PrimitiveProcessor::ProcessedIndexBufferType::kNone ||
-      shader_32bit_index_dma) {
+  if (const int32_t skip_mode = REXCVAR_GET(perf_skip_draws);
+      skip_mode == 1 || (skip_mode == 2 && (!pixel_shader || !normalized_color_mask)) ||
+      (skip_mode == 3 && pixel_shader && normalized_color_mask)) {
+    // Skipped for the experiment.
+  } else if (primitive_processing_result.index_buffer_type ==
+                 PrimitiveProcessor::ProcessedIndexBufferType::kNone ||
+             shader_32bit_index_dma) {
     deferred_command_buffer_.CmdVkDraw(primitive_processing_result.host_draw_vertex_count, 1, 0, 0);
   } else {
     std::pair<VkBuffer, VkDeviceSize> index_buffer;
@@ -5157,6 +5191,173 @@ bool VulkanCommandProcessor::CanEndSubmissionImmediately() const {
   return !submission_open_ || (!scratch_buffer_used_ && !pipeline_cache_->IsCreatingPipelines());
 }
 
+// Perf diagnostics of the Android port: time the processor thread spends waiting
+// for the GPU (the previous frame's fence) and for the replay thread.
+static double g_frame_fence_wait_ms = 0;
+static double g_replay_wait_ms = 0;
+
+bool VulkanCommandProcessor::CreateCommandBuffer(CommandBuffer& command_buffer_out) {
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  CommandBuffer command_buffer;
+  VkCommandPoolCreateInfo command_pool_create_info;
+  command_pool_create_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+  command_pool_create_info.pNext = nullptr;
+  command_pool_create_info.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+  command_pool_create_info.queueFamilyIndex = vulkan_device->queue_family_graphics_compute();
+  if (dfn.vkCreateCommandPool(device, &command_pool_create_info, nullptr, &command_buffer.pool) !=
+      VK_SUCCESS) {
+    REXGPU_ERROR("Failed to create a Vulkan command pool");
+    return false;
+  }
+  VkCommandBufferAllocateInfo command_buffer_allocate_info;
+  command_buffer_allocate_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+  command_buffer_allocate_info.pNext = nullptr;
+  command_buffer_allocate_info.commandPool = command_buffer.pool;
+  command_buffer_allocate_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  command_buffer_allocate_info.commandBufferCount = 1;
+  if (dfn.vkAllocateCommandBuffers(device, &command_buffer_allocate_info,
+                                   &command_buffer.buffer) != VK_SUCCESS) {
+    REXGPU_ERROR("Failed to allocate a Vulkan command buffer");
+    dfn.vkDestroyCommandPool(device, command_buffer.pool, nullptr);
+    return false;
+  }
+  command_buffer_out = command_buffer;
+  return true;
+}
+
+bool VulkanCommandProcessor::BeginReplay() {
+  while (command_buffers_writable_.size() < 2) {
+    CommandBuffer command_buffer;
+    if (!CreateCommandBuffer(command_buffer)) {
+      return false;
+    }
+    command_buffers_writable_.push_back(command_buffer);
+  }
+  current_main_command_buffer_ = command_buffers_writable_.back();
+  command_buffers_writable_.pop_back();
+  current_uploads_command_buffer_ = command_buffers_writable_.back();
+  command_buffers_writable_.pop_back();
+  if (!replay_thread_.joinable()) {
+    replay_stop_ = false;
+    replay_thread_ = std::thread([this] { ReplayThreadMain(); });
+  }
+  replay_failed_ = false;
+  replay_open_ = true;
+  ReplayJob begin_job;
+  begin_job.type = ReplayJob::Type::kBegin;
+  begin_job.command_buffer = current_main_command_buffer_;
+  ReplayPost(std::move(begin_job));
+  return true;
+}
+
+void VulkanCommandProcessor::ReplayPost(ReplayJob&& job) {
+  {
+    std::lock_guard<std::mutex> lock(replay_mutex_);
+    replay_jobs_.push_back(std::move(job));
+  }
+  replay_wake_cv_.notify_one();
+}
+
+void VulkanCommandProcessor::ReplayFlushChunk(bool force) {
+  if (!replay_open_) {
+    return;
+  }
+  // The render areas are tightened over the whole submission, at its end.
+  if (!force && (REXCVAR_GET(vulkan_tight_render_area) || !REXCVAR_GET(vulkan_stream_replay))) {
+    return;
+  }
+  // About 64 KB of commands: a few hundred draws.
+  if (deferred_command_buffer_.stream_size_bytes() < (force ? 1 : 64 * 1024)) {
+    return;
+  }
+  ReplayJob job;
+  job.type = ReplayJob::Type::kChunk;
+  {
+    std::lock_guard<std::mutex> lock(replay_mutex_);
+    if (!replay_free_streams_.empty()) {
+      job.stream = std::move(replay_free_streams_.back());
+      replay_free_streams_.pop_back();
+    }
+  }
+  deferred_command_buffer_.TakeStream(job.stream);
+  ReplayPost(std::move(job));
+}
+
+void VulkanCommandProcessor::ReplayWaitIdle() {
+  std::unique_lock<std::mutex> lock(replay_mutex_);
+  replay_idle_cv_.wait(lock, [this] { return replay_jobs_.empty() && !replay_busy_; });
+}
+
+void VulkanCommandProcessor::ReplayShutdown() {
+  if (!replay_thread_.joinable()) {
+    return;
+  }
+  ReplayWaitIdle();
+  {
+    std::lock_guard<std::mutex> lock(replay_mutex_);
+    replay_stop_ = true;
+  }
+  replay_wake_cv_.notify_all();
+  replay_thread_.join();
+  replay_open_ = false;
+}
+
+void VulkanCommandProcessor::ReplayThreadMain() {
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  VkCommandBuffer open_command_buffer = VK_NULL_HANDLE;
+  std::unique_lock<std::mutex> lock(replay_mutex_);
+  for (;;) {
+    replay_wake_cv_.wait(lock, [this] { return replay_stop_ || !replay_jobs_.empty(); });
+    if (replay_jobs_.empty()) {
+      if (replay_stop_) {
+        return;
+      }
+      continue;
+    }
+    ReplayJob job = std::move(replay_jobs_.front());
+    replay_jobs_.pop_front();
+    replay_busy_ = true;
+    lock.unlock();
+    switch (job.type) {
+      case ReplayJob::Type::kBegin: {
+        open_command_buffer = job.command_buffer.buffer;
+        VkCommandBufferBeginInfo begin_info;
+        begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        begin_info.pNext = nullptr;
+        begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        begin_info.pInheritanceInfo = nullptr;
+        if (dfn.vkResetCommandPool(vulkan_device->device(), job.command_buffer.pool, 0) !=
+                VK_SUCCESS ||
+            dfn.vkBeginCommandBuffer(job.command_buffer.buffer, &begin_info) != VK_SUCCESS) {
+          replay_failed_ = true;
+        }
+      } break;
+      case ReplayJob::Type::kChunk:
+        if (!replay_failed_) {
+          deferred_command_buffer_.ExecuteStream(job.stream, open_command_buffer);
+        }
+        break;
+      case ReplayJob::Type::kEnd:
+        if (dfn.vkEndCommandBuffer(job.command_buffer.buffer) != VK_SUCCESS) {
+          replay_failed_ = true;
+        }
+        break;
+    }
+    lock.lock();
+    if (job.type == ReplayJob::Type::kChunk) {
+      job.stream.clear();
+      replay_free_streams_.push_back(std::move(job.stream));
+    }
+    replay_busy_ = false;
+    if (replay_jobs_.empty()) {
+      replay_idle_cv_.notify_all();
+    }
+  }
+}
+
 bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
@@ -5177,7 +5378,14 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
   // is still available, and whether the await was successful.
   uint64_t await_submission =
       is_opening_frame ? closed_frame_submissions_[frame_current_ % kMaxFramesInFlight] : 0;
+  const auto fence_wait_start = std::chrono::steady_clock::now();
   CheckSubmissionFenceAndDeviceLoss(await_submission);
+  if (is_opening_frame) {
+    g_frame_fence_wait_ms +=
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                  fence_wait_start)
+            .count();
+  }
   if (device_lost_ || submission_completed_ < await_submission) {
     return false;
   }
@@ -5196,6 +5404,9 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
   }
 
   if (!submission_open_) {
+    if (!BeginReplay()) {
+      return false;
+    }
     submission_open_ = true;
 
     // Start a new deferred command buffer - will submit it to the real one in
@@ -5340,32 +5551,6 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       }
       semaphores_free_.push_back(semaphore);
     }
-    if (command_buffers_writable_.empty()) {
-      CommandBuffer command_buffer;
-      VkCommandPoolCreateInfo command_pool_create_info;
-      command_pool_create_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-      command_pool_create_info.pNext = nullptr;
-      command_pool_create_info.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
-      command_pool_create_info.queueFamilyIndex = vulkan_device->queue_family_graphics_compute();
-      if (dfn.vkCreateCommandPool(device, &command_pool_create_info, nullptr,
-                                  &command_buffer.pool) != VK_SUCCESS) {
-        REXGPU_ERROR("Failed to create a Vulkan command pool");
-        return false;
-      }
-      VkCommandBufferAllocateInfo command_buffer_allocate_info;
-      command_buffer_allocate_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-      command_buffer_allocate_info.pNext = nullptr;
-      command_buffer_allocate_info.commandPool = command_buffer.pool;
-      command_buffer_allocate_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-      command_buffer_allocate_info.commandBufferCount = 1;
-      if (dfn.vkAllocateCommandBuffers(device, &command_buffer_allocate_info,
-                                       &command_buffer.buffer) != VK_SUCCESS) {
-        REXGPU_ERROR("Failed to allocate a Vulkan command buffer");
-        dfn.vkDestroyCommandPool(device, command_buffer.pool, nullptr);
-        return false;
-      }
-      command_buffers_writable_.push_back(command_buffer);
-    }
   }
 
   bool is_closing_frame = is_swap && frame_open_;
@@ -5447,27 +5632,47 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
 
     SubmitBarriers(true);
 
-    assert_false(command_buffers_writable_.empty());
-    CommandBuffer command_buffer = command_buffers_writable_.back();
-    if (dfn.vkResetCommandPool(device, command_buffer.pool, 0) != VK_SUCCESS) {
-      REXGPU_ERROR("Failed to reset a Vulkan command pool");
+    const CommandBuffer command_buffer = current_main_command_buffer_;
+    const CommandBuffer uploads_command_buffer = current_uploads_command_buffer_;
+    if (REXCVAR_GET(vulkan_tight_render_area)) {
+      deferred_command_buffer_.TightenRenderAreas();
+    }
+    // The last of the commands go to the replay thread, which also ends the
+    // command buffer; the uploads, known only now, are recorded here meanwhile.
+    ReplayFlushChunk(true);
+    {
+      ReplayJob end_job;
+      end_job.type = ReplayJob::Type::kEnd;
+      end_job.command_buffer = command_buffer;
+      ReplayPost(std::move(end_job));
+    }
+    bool uploads_recorded = false;
+    if (dfn.vkResetCommandPool(device, uploads_command_buffer.pool, 0) == VK_SUCCESS) {
+      VkCommandBufferBeginInfo uploads_begin_info;
+      uploads_begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+      uploads_begin_info.pNext = nullptr;
+      uploads_begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+      uploads_begin_info.pInheritanceInfo = nullptr;
+      if (dfn.vkBeginCommandBuffer(uploads_command_buffer.buffer, &uploads_begin_info) ==
+          VK_SUCCESS) {
+        shared_memory_->RecordDeferredUploads(uploads_command_buffer.buffer);
+        uploads_recorded = dfn.vkEndCommandBuffer(uploads_command_buffer.buffer) == VK_SUCCESS;
+      }
+    }
+    {
+      const auto replay_wait_start = std::chrono::steady_clock::now();
+      ReplayWaitIdle();
+      g_replay_wait_ms += std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - replay_wait_start)
+                              .count();
+    }
+    replay_open_ = false;
+    if (!uploads_recorded || replay_failed_) {
+      REXGPU_ERROR("Failed to record a Vulkan command buffer");
       return false;
     }
-    VkCommandBufferBeginInfo command_buffer_begin_info;
-    command_buffer_begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    command_buffer_begin_info.pNext = nullptr;
-    command_buffer_begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    command_buffer_begin_info.pInheritanceInfo = nullptr;
-    if (dfn.vkBeginCommandBuffer(command_buffer.buffer, &command_buffer_begin_info) != VK_SUCCESS) {
-      REXGPU_ERROR("Failed to begin a Vulkan command buffer");
-      return false;
-    }
-    shared_memory_->RecordDeferredUploads(command_buffer.buffer);
-    deferred_command_buffer_.Execute(command_buffer.buffer);
-    if (dfn.vkEndCommandBuffer(command_buffer.buffer) != VK_SUCCESS) {
-      REXGPU_ERROR("Failed to end a Vulkan command buffer");
-      return false;
-    }
+    const VkCommandBuffer submit_command_buffers[2] = {uploads_command_buffer.buffer,
+                                                       command_buffer.buffer};
 
     VkSubmitInfo submit_info;
     submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -5481,8 +5686,8 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       submit_info.pWaitSemaphores = nullptr;
       submit_info.pWaitDstStageMask = nullptr;
     }
-    submit_info.commandBufferCount = 1;
-    submit_info.pCommandBuffers = &command_buffer.buffer;
+    submit_info.commandBufferCount = 2;
+    submit_info.pCommandBuffers = submit_command_buffers;
     submit_info.signalSemaphoreCount = 0;
     submit_info.pSignalSemaphores = nullptr;
     assert_false(fences_free_.empty());
@@ -5508,8 +5713,13 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       submit_ms += std::chrono::duration<double, std::milli>(done - locked).count();
       ++submits;
       if (done - last_log >= std::chrono::seconds(5)) {
-        REXGPU_INFO("submits: {} in 5 s, queue wait {:.2f} ms, vkQueueSubmit {:.2f} ms (averages)",
-                    submits, wait_ms / submits, submit_ms / submits);
+        REXGPU_INFO(
+            "submits: {} in 5 s, queue wait {:.2f} ms, vkQueueSubmit {:.2f} ms (averages); per "
+            "second: waiting for the previous frame on the GPU {:.0f} ms, for the replay thread "
+            "{:.0f} ms",
+            submits, wait_ms / submits, submit_ms / submits, g_frame_fence_wait_ms / 5,
+            g_replay_wait_ms / 5);
+        g_frame_fence_wait_ms = g_replay_wait_ms = 0;
         wait_ms = submit_ms = 0;
         submits = 0;
         last_log = done;
@@ -5531,8 +5741,10 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       submissions_in_flight_semaphores_.emplace_back(submission_current, semaphore);
     }
     current_submission_wait_semaphores_.clear();
+    command_buffers_submitted_.emplace_back(submission_current, uploads_command_buffer);
     command_buffers_submitted_.emplace_back(submission_current, command_buffer);
-    command_buffers_writable_.pop_back();
+    current_main_command_buffer_ = {};
+    current_uploads_command_buffer_ = {};
     // Increments the current submission number, going to the next submission.
     submissions_in_flight_fences_.push_back(fence);
     fences_free_.pop_back();

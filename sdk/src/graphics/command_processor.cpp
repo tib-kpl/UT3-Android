@@ -19,6 +19,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <fstream>
 
 #include <rex/platform.h>
 #if REX_PLATFORM_MAC || REX_PLATFORM_IOS
@@ -270,6 +271,7 @@ void CommandProcessor::WorkerThreadMain() {
       // We spin here waiting for new ones, as the overhead of waiting on our
       // event is too high.
       PrepareForWait();
+      const auto stall_start = std::chrono::steady_clock::now();
       uint32_t loop_count = 0;
       do {
         // If we spin around too much, revert to a "low-power" state.
@@ -285,6 +287,24 @@ void CommandProcessor::WorkerThreadMain() {
       } while (worker_running_ && !background_gate_.requested() && pending_fns_.empty() &&
                (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index));
       ReturnFromWait();
+      {
+        // Perf diagnostics of the Android port: how much of the time this
+        // thread has nothing to do (the guest is the slower side then).
+        static double stalled_s = 0;
+        static uint32_t stalls = 0;
+        static auto window_start = stall_start;
+        const auto now = std::chrono::steady_clock::now();
+        stalled_s += std::chrono::duration<double>(now - stall_start).count();
+        ++stalls;
+        const double window_s = std::chrono::duration<double>(now - window_start).count();
+        if (window_s >= 5.0) {
+          REXGPU_INFO("gpu thread idle {:.0f}% of the time, {} waits/s", stalled_s / window_s * 100,
+                      uint32_t(stalls / window_s));
+          stalled_s = 0;
+          stalls = 0;
+          window_start = now;
+        }
+      }
       if (!worker_running_ || background_gate_.requested() || !pending_fns_.empty()) {
         continue;
       }
@@ -695,6 +715,11 @@ void CommandProcessor::PrepareForWait() {}
 
 void CommandProcessor::ReturnFromWait() {}
 
+REXCVAR_DEFINE_BOOL(gpu_ring_progress, false, "GPU",
+                    "Report ring buffer progress to the guest while a batch is still being "
+                    "executed, not only when it is done.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t write_index) {
   SCOPE_profile_cpu_f("gpu");
 
@@ -702,12 +727,28 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
   memory::RingBuffer reader(memory_->TranslatePhysical(primary_buffer_ptr_), primary_buffer_size_);
   reader.set_read_offset(read_index * sizeof(uint32_t));
   reader.set_write_offset(write_index * sizeof(uint32_t));
+  // Give the ring space back to the guest as the packets are consumed, not only
+  // when the whole batch is done: a guest that has filled the ring would
+  // otherwise wait for the entire batch (up to a frame of draws) before it can
+  // write again, and the two threads would run in turn instead of together.
+  const uint32_t kReadPtrReportBytes = REXCVAR_GET(gpu_ring_progress) ? 4096 : 0xFFFFFFFFu;
+  uint32_t reported_offset = uint32_t(reader.read_offset());
   do {
     if (!ExecutePacket(&reader)) {
       // This probably should be fatal - but we're going to continue anyways.
       REXGPU_ERROR("**** PRIMARY RINGBUFFER: Failed to execute packet.");
       assert_always();
       break;
+    }
+    if (read_ptr_writeback_ptr_) {
+      const uint32_t offset = uint32_t(reader.read_offset());
+      const uint32_t capacity = uint32_t(reader.capacity());
+      if ((offset + capacity - reported_offset) % capacity >= kReadPtrReportBytes) {
+        reported_offset = offset;
+        memory::store_and_swap<uint32_t>(memory_->TranslatePhysical(read_ptr_writeback_ptr_),
+                                         offset / sizeof(uint32_t));
+        NotifyRingProgress();
+      }
     }
   } while (reader.read_count());
 
@@ -1153,6 +1194,36 @@ static void MeasureSwapRate() {
     REXGPU_INFO("swap rate: {:.1f} fps", double(log_frames) * double(frequency) / double(now - log_start));
     log_start = now;
     log_frames = 0;
+  }
+
+  // Perf experiments of the Android port: a file `ab.txt` next to ut3.toml with
+  // "<cvar> <value A> <value B>" switches that setting between the two values
+  // every 10 s and logs the swap rate of each stretch, to compare settings in
+  // the same scene.
+  static uint64_t ab_start = 0;
+  static uint32_t ab_frames = 0;
+  static bool ab_second = false;
+  static std::string ab_name;
+  ++ab_frames;
+  if (!ab_start) {
+    ab_start = now;
+    ab_frames = 0;
+  } else if (now - ab_start >= frequency * 10) {
+    if (!ab_name.empty()) {
+      REXGPU_INFO("ab {} = {}: {:.1f} fps", ab_name, ab_second ? "B" : "A",
+                  double(ab_frames) * double(frequency) / double(now - ab_start));
+    }
+    std::ifstream file("/sdcard/Android/data/com.devz.ut3/files/ab.txt");
+    std::string name, value_a, value_b;
+    if (file >> name >> value_a >> value_b) {
+      ab_second = !ab_second;
+      ab_name = name;
+      rex::cvar::SetFlagByName(name, ab_second ? value_b : value_a);
+    } else {
+      ab_name.clear();
+    }
+    ab_start = now;
+    ab_frames = 0;
   }
 }
 

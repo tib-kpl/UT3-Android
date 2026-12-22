@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 
 #include <rex/assert.h>
 #include <rex/cvar.h>
@@ -146,14 +147,19 @@ void DeferredCommandBuffer::TightenRenderAreas() {
 }
 
 void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
-#if XE_GPU_FINE_GRAINED_DRAW_SCOPES
-  SCOPE_profile_cpu_f("gpu");
-#endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
-
   if (REXCVAR_GET(vulkan_tight_render_area)) {
     TightenRenderAreas();
   }
+  ExecuteStream(command_stream_, command_buffer);
+}
 
+void DeferredCommandBuffer::TakeStream(std::vector<uintmax_t>& out) {
+  out.clear();
+  std::swap(command_stream_, out);
+}
+
+void DeferredCommandBuffer::ExecuteStream(const std::vector<uintmax_t>& command_stream,
+                                          VkCommandBuffer command_buffer) const {
   const ui::vulkan::VulkanDevice::Functions& dfn =
       command_processor_.GetVulkanDevice()->functions();
   // Perf diagnostics of the Android port: what a frame asks of the GPU, logged
@@ -162,8 +168,8 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
   static uint32_t executions = 0;
   static auto last_log = std::chrono::steady_clock::now();
   ++executions;
-  const uintmax_t* stream = command_stream_.data();
-  size_t stream_remaining = command_stream_.size();
+  const uintmax_t* stream = command_stream.data();
+  size_t stream_remaining = command_stream.size();
   while (stream_remaining) {
     const CommandHeader& header = *reinterpret_cast<const CommandHeader*>(stream);
     stream += kCommandHeaderSizeElements;
@@ -452,7 +458,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
     const double seconds = std::chrono::duration<double>(now - last_log).count();
     auto per_s = [&](Command c) { return uint32_t(command_counts[uint32_t(c)] / seconds); };
     REXGPU_INFO(
-        "gpu cmds/s: submits {}, draws {} + indexed {}, renderpasses {} + dynamic {}, "
+        "gpu cmds/s: chunks {}, draws {} + indexed {}, renderpasses {} + dynamic {}, "
         "barriers {}, pipelines {}, descsets {}, dispatch {}, copy buf {} + buf2img {}, "
         "clears {} + {}, queries {}",
         uint32_t(executions / seconds), per_s(Command::kVkDraw), per_s(Command::kVkDrawIndexed),
