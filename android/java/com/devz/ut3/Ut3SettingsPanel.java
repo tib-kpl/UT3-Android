@@ -134,14 +134,32 @@ final class Ut3SettingsPanel extends ContextWrapper {
                     Ut3Config.set(this, "resolution", "\"" + RESOLUTIONS[index] + "\"");
                     needsRestart = true;
                 });
+        if (GameQuality.available(this)) {
+            final int[] percents = {100, 85, 75, 66, 50};
+            int current = GameQuality.screenPercentage(this);
+            int selected = 0;
+            for (int i = 0; i < percents.length; i++) {
+                if (Math.abs(percents[i] - current) < Math.abs(percents[selected] - current)) {
+                    selected = i;
+                }
+            }
+            menu.choice(text("Taille du rendu 3D", "3D render size"),
+                    new String[]{"100 %", "85 %", "75 %", "66 %", "50 %"}, selected, 0, index -> {
+                        if (GameQuality.setScreenPercentage(this, percents[index])) {
+                            needsRestart = true;
+                        }
+                    });
+            menu.note(text("Le jeu dessine la scene 3D a cette part de sa taille puis l'agrandit : l'image est plus douce mais bien plus fluide dans les scenes lourdes en pixels. L'interface reste nette. Prend effet apres relance.",
+                    "The game draws the 3D scene at this share of its size and scales it up: a softer image, but much smoother in pixel-heavy scenes. The interface stays sharp. Applies after a restart."));
+        }
         menu.choice(text("Filtrage anisotrope", "Anisotropic filtering"),
                 new String[]{text("Desactive", "Off"), "2x", "4x"}, anisotropic, 2, index -> {
                     anisotropic = index;
                     Ut3Config.set(this, "anisotropic_override", String.valueOf(ANISOTROPIC[index]));
                     needsRestart = true;
                 });
-        menu.note(text("Si le jeu saccade : essayez 576p ou 540p (le jeu est dessine plus petit puis agrandi) et le filtrage desactive. Prend effet apres relance.",
-                "If the game stutters: try 576p or 540p (the game is drawn smaller, then scaled up) and filtering off. Applies after a restart."));
+        menu.note(text("Si le jeu saccade : baissez la taille du rendu 3D (ci-dessus) et desactivez le filtrage. La resolution du jeu ne change que l'affichage final. Prend effet apres relance.",
+                "If the game stutters: lower the 3D render size (above) and turn filtering off. The game resolution only changes the final display. Applies after a restart."));
         restartButton();
     }
 

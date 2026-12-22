@@ -187,6 +187,18 @@ Menu (Select + Start) > Display > FPS counter turns on a small readout of the ga
 rate. Drag it where you want it. The same figure is logged every 5 seconds in
 `userdata/logs/ut3_NNN.log` (`swap rate`).
 
+### 3D render size
+
+Display > Quality > "3D render size" (100, 85, 75, 66 or 50 %) sets the game's own
+`ScreenPercentage`: the 3D scene is drawn at that share of 1280x720 and scaled up, the
+interface stays sharp. On the Snapdragon 8 Gen 2 handhelds the frame rate is limited by
+pixel shading in open scenes (a test scene went from 35 to 60 FPS with the colour draws
+cut to one pixel), so this is the lever that helps most; corridor scenes with many
+thousands of draws per frame are limited by the CPU and gain little. The value is
+written in place in `UTGame/Config/Xenon/Cooked/Coalesced.ini` of the extracted game
+files (only the digits change); a game played straight from a disc image can't be
+changed. The game rereads it at the next start.
+
 ### System link (LAN)
 
 Two devices on the same Wi-Fi can play together: one picks Multiplayer > Host Game (game type
