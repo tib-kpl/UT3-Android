@@ -73,6 +73,7 @@ class VulkanDevice {
     float maxSamplerAnisotropy = 1.0f;
     uint32_t maxViewportDimensions[2] = {4096, 4096};
     VkDeviceSize minUniformBufferOffsetAlignment = 256;
+    float timestampPeriod = 1.0f;
     VkDeviceSize minStorageBufferOffsetAlignment = 256;
     uint32_t maxFramebufferWidth = 4096;
     uint32_t maxFramebufferHeight = 4096;

@@ -45,6 +45,34 @@ class DeferredCommandBuffer {
   // Moves what has been recorded so far into `out` (whose old content is
   // dropped, and whose capacity is reused for further recording).
   void TakeStream(std::vector<uintmax_t>& out);
+
+  // GPU time profiling (Android perf work): timestamps are written whenever the
+  // kind of command changes (draw, compute, copy, render pass, barrier), and
+  // the time between two timestamps is charged to the kind in between.
+  enum ProfileCategory : uint8_t {
+    kProfileOther,
+    kProfileDraw,
+    kProfileCompute,
+    kProfileCopy,
+    kProfilePass,
+    kProfileBarrier,
+    kProfileCategoryCount,
+  };
+  void BeginProfile(VkQueryPool pool, uint32_t first_query, uint32_t capacity) {
+    profile_pool_ = pool;
+    profile_first_query_ = first_query;
+    profile_capacity_ = capacity;
+    profile_count_ = 0;
+    profile_category_ = kProfileOther;
+    profile_categories_.clear();
+  }
+  void EndProfile() { profile_pool_ = VK_NULL_HANDLE; }
+  bool profiling() const { return profile_pool_ != VK_NULL_HANDLE; }
+  // First timestamp of the command buffer, and the last one.
+  void ProfileStart(VkCommandBuffer command_buffer) const;
+  void ProfileFinish(VkCommandBuffer command_buffer) const;
+  uint32_t profile_count() const { return profile_count_; }
+  const std::vector<uint8_t>& profile_categories() const { return profile_categories_; }
   size_t stream_size_bytes() const { return command_stream_.size() * sizeof(uintmax_t); }
 
   // render_pass_begin->pNext of all barriers must be null.
@@ -599,6 +627,13 @@ class DeferredCommandBuffer {
 
   // uintmax_t to ensure uint64_t and pointer alignment of all structures.
   std::vector<uintmax_t> command_stream_;
+  static uint8_t ProfileCategoryOf(Command command);
+  mutable VkQueryPool profile_pool_ = VK_NULL_HANDLE;
+  mutable uint32_t profile_first_query_ = 0;
+  mutable uint32_t profile_capacity_ = 0;
+  mutable uint32_t profile_count_ = 0;
+  mutable uint8_t profile_category_ = 0;
+  mutable std::vector<uint8_t> profile_categories_;
 };
 
 }  // namespace rex::graphics::vulkan

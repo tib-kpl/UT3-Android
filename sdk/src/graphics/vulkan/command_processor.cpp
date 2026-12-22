@@ -53,6 +53,27 @@
 
 REXCVAR_DECLARE(int32_t, readback_resolve_max_kb);
 
+REXCVAR_DEFINE_BOOL(gpu_profile, false, "GPU/Vulkan",
+                    "Measure the GPU time of each kind of command (draws, compute, copies, render "
+                    "passes, barriers, uploads) with timestamp queries and log it every 5 s.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_INT32(vulkan_frames_in_flight, 3, "GPU/Vulkan",
+                     "How many frames the command processor lets the GPU have queued (2 to 8) "
+                     "before it waits for the oldest. More hides a slow submit-to-completion "
+                     "latency, at the cost of input delay.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+static uint32_t FramesInFlight() {
+  static const uint32_t frames =
+      uint32_t(std::min(std::max(REXCVAR_GET(vulkan_frames_in_flight), 2), 8));
+  return frames;
+}
+
+REXCVAR_DEFINE_BOOL(vulkan_poll_fences, false, "GPU/Vulkan",
+                    "Wait for the GPU by polling its fences instead of one blocking wait.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(vulkan_stream_replay, false, "GPU/Vulkan",
                     "Replay the recorded commands into the driver on a thread of their own while "
                     "the guest keeps drawing, instead of all at the end of the submission.")
@@ -2092,6 +2113,10 @@ void VulkanCommandProcessor::ShutdownContext() {
   sparse_memory_binds_.clear();
 
   ReplayShutdown();
+  if (gpu_profile_pool_ != VK_NULL_HANDLE) {
+    dfn.vkDestroyQueryPool(device, gpu_profile_pool_, nullptr);
+    gpu_profile_pool_ = VK_NULL_HANDLE;
+  }
   deferred_command_buffer_.Reset();
   for (const CommandBuffer& command_buffer :
        {current_main_command_buffer_, current_uploads_command_buffer_}) {
@@ -2469,7 +2494,7 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
         const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
         const VkDevice device = vulkan_device->device();
 
-        uint32_t swap_frame_index = uint32_t(frame_current_ % kMaxFramesInFlight);
+        uint32_t swap_frame_index = uint32_t(frame_current_ % FramesInFlight());
         bool use_fxaa = swap_post_effect == SwapPostEffect::kFxaa ||
                         swap_post_effect == SwapPostEffect::kFxaaExtreme;
 
@@ -5073,9 +5098,20 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
     // defined by vkQueueSubmit additionally include in the first
     // synchronization scope all commands that occur earlier in submission
     // order."
-    VkResult wait_result =
-        dfn.vkWaitForFences(device, uint32_t(await_submission - submission_completed_),
-                            submissions_in_flight_fences_.data(), VK_TRUE, UINT64_MAX);
+    VkResult wait_result;
+    if (REXCVAR_GET(vulkan_poll_fences)) {
+      // Perf experiment of the Android port: a blocking wait may only be woken
+      // some time after the GPU is done; polling notices it right away.
+      const uint32_t count = uint32_t(await_submission - submission_completed_);
+      while ((wait_result = dfn.vkWaitForFences(device, count, submissions_in_flight_fences_.data(),
+                                                VK_TRUE, 0)) == VK_TIMEOUT) {
+        std::this_thread::yield();
+      }
+    } else {
+      wait_result =
+          dfn.vkWaitForFences(device, uint32_t(await_submission - submission_completed_),
+                              submissions_in_flight_fences_.data(), VK_TRUE, UINT64_MAX);
+    }
     if (wait_result == VK_SUCCESS) {
       fences_awaited += await_submission - submission_completed_;
     } else {
@@ -5196,8 +5232,69 @@ bool VulkanCommandProcessor::CanEndSubmissionImmediately() const {
 
 // Perf diagnostics of the Android port: time the processor thread spends waiting
 // for the GPU (the previous frame's fence) and for the replay thread.
+static std::chrono::steady_clock::time_point g_submit_times[64];
+static double g_fence_latency_ms = 0;
+static uint32_t g_fence_latency_n = 0;
 static double g_frame_fence_wait_ms = 0;
 static double g_replay_wait_ms = 0;
+
+void VulkanCommandProcessor::ProcessGpuProfiles() {
+  static double ms[DeferredCommandBuffer::kProfileCategoryCount] = {};
+  static double uploads_ms = 0, total_ms = 0, gaps_ms = 0;
+  static uint64_t previous_end = 0;
+  static uint32_t submissions = 0;
+  static auto window_start = std::chrono::steady_clock::now();
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  while (!gpu_profiles_pending_.empty() &&
+         gpu_profiles_pending_.front().submission <= submission_completed_) {
+    const PendingGpuProfile profile = std::move(gpu_profiles_pending_.front());
+    gpu_profiles_pending_.pop_front();
+    if (profile.count < 2) {
+      continue;
+    }
+    std::vector<uint64_t> t(2 + profile.count);
+    if (vulkan_device->functions().vkGetQueryPoolResults(
+            vulkan_device->device(), gpu_profile_pool_, profile.base_query, uint32_t(t.size()),
+            t.size() * sizeof(uint64_t), t.data(), sizeof(uint64_t),
+            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS) {
+      continue;
+    }
+    const double period_ms = double(vulkan_device->properties().timestampPeriod) * 1e-6;
+    if (previous_end && t[0] > previous_end && double(t[0] - previous_end) * period_ms < 500.0) {
+      gaps_ms += double(t[0] - previous_end) * period_ms;
+    }
+    previous_end = t[2 + profile.count - 1];
+    uploads_ms += double(t[1] - t[0]) * period_ms;
+    for (uint32_t i = 1; i < profile.count; ++i) {
+      ms[profile.categories[i]] += double(t[2 + i] - t[2 + i - 1]) * period_ms;
+    }
+    total_ms += double(t[2 + profile.count - 1] - t[0]) * period_ms;
+    ++submissions;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  const double window_s = std::chrono::duration<double>(now - window_start).count();
+  if (window_s >= 5.0 && submissions) {
+    REXGPU_INFO(
+        "gpu time per second (ms): uploads {:.0f}, draws {:.0f}, compute {:.0f}, copies {:.0f}, "
+        "render passes {:.0f}, barriers {:.0f}, other {:.0f}; busy {:.0f} over {} submissions; GPU "
+        "idle or on other work between submissions {:.0f}",
+        uploads_ms / window_s, ms[DeferredCommandBuffer::kProfileDraw] / window_s,
+        ms[DeferredCommandBuffer::kProfileCompute] / window_s,
+        ms[DeferredCommandBuffer::kProfileCopy] / window_s,
+        ms[DeferredCommandBuffer::kProfilePass] / window_s,
+        ms[DeferredCommandBuffer::kProfileBarrier] / window_s,
+        ms[DeferredCommandBuffer::kProfileOther] / window_s, total_ms / window_s, submissions,
+        gaps_ms / window_s);
+    for (double& value : ms) {
+      value = 0;
+    }
+    uploads_ms = total_ms = gaps_ms = 0;
+    submissions = 0;
+    window_start = now;
+  } else if (window_s >= 5.0) {
+    window_start = now;
+  }
+}
 
 bool VulkanCommandProcessor::CreateCommandBuffer(CommandBuffer& command_buffer_out) {
   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
@@ -5248,6 +5345,35 @@ bool VulkanCommandProcessor::BeginReplay() {
   }
   replay_failed_ = false;
   replay_open_ = true;
+  gpu_profile_current_ = false;
+  deferred_command_buffer_.EndProfile();
+  if (REXCVAR_GET(gpu_profile)) {
+    constexpr uint32_t kRing = 8, kQueries = 4096;
+    const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+    if (gpu_profile_pool_ == VK_NULL_HANDLE) {
+      VkQueryPoolCreateInfo pool_info = {};
+      pool_info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+      pool_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+      pool_info.queryCount = kRing * kQueries;
+      if (vulkan_device->functions().vkCreateQueryPool(vulkan_device->device(), &pool_info,
+                                                       nullptr, &gpu_profile_pool_) !=
+          VK_SUCCESS) {
+        gpu_profile_pool_ = VK_NULL_HANDLE;
+      }
+    }
+    const uint32_t ring = gpu_profile_next_ring_ % kRing;
+    bool ring_busy = false;
+    for (const PendingGpuProfile& pending : gpu_profiles_pending_) {
+      ring_busy |= pending.base_query == ring * kQueries;
+    }
+    if (gpu_profile_pool_ != VK_NULL_HANDLE && !ring_busy) {
+      ++gpu_profile_next_ring_;
+      gpu_profile_current_ = true;
+      gpu_profile_current_base_ = ring * kQueries;
+      deferred_command_buffer_.BeginProfile(gpu_profile_pool_, gpu_profile_current_base_ + 2,
+                                            kQueries - 2);
+    }
+  }
   ReplayJob begin_job;
   begin_job.type = ReplayJob::Type::kBegin;
   begin_job.command_buffer = current_main_command_buffer_;
@@ -5336,6 +5462,8 @@ void VulkanCommandProcessor::ReplayThreadMain() {
                 VK_SUCCESS ||
             dfn.vkBeginCommandBuffer(job.command_buffer.buffer, &begin_info) != VK_SUCCESS) {
           replay_failed_ = true;
+        } else {
+          deferred_command_buffer_.ProfileStart(job.command_buffer.buffer);
         }
       } break;
       case ReplayJob::Type::kChunk:
@@ -5344,6 +5472,7 @@ void VulkanCommandProcessor::ReplayThreadMain() {
         }
         break;
       case ReplayJob::Type::kEnd:
+        deferred_command_buffer_.ProfileFinish(job.command_buffer.buffer);
         if (dfn.vkEndCommandBuffer(job.command_buffer.buffer) != VK_SUCCESS) {
           replay_failed_ = true;
         }
@@ -5380,15 +5509,24 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
   // await the availability of the current frame. Also check whether the device
   // is still available, and whether the await was successful.
   uint64_t await_submission =
-      is_opening_frame ? closed_frame_submissions_[frame_current_ % kMaxFramesInFlight] : 0;
+      is_opening_frame ? closed_frame_submissions_[frame_current_ % FramesInFlight()] : 0;
   const auto fence_wait_start = std::chrono::steady_clock::now();
   CheckSubmissionFenceAndDeviceLoss(await_submission);
+  // Only waits that really blocked tell when the GPU finished.
+  if (is_opening_frame && await_submission && submission_completed_ >= await_submission &&
+      std::chrono::steady_clock::now() - fence_wait_start > std::chrono::milliseconds(1)) {
+    g_fence_latency_ms += std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - g_submit_times[await_submission % 64])
+                              .count();
+    ++g_fence_latency_n;
+  }
   if (is_opening_frame) {
     g_frame_fence_wait_ms +=
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                   fence_wait_start)
             .count();
   }
+  ProcessGpuProfiles();
   if (device_lost_ || submission_completed_ < await_submission) {
     return false;
   }
@@ -5397,9 +5535,9 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     // Update the completed frame index, also obtaining the actual completed
     // frame number (since the CPU may be actually less than 3 frames behind)
     // before reclaiming resources tracked with the frame number.
-    frame_completed_ = std::max(frame_current_, uint64_t(kMaxFramesInFlight)) - kMaxFramesInFlight;
+    frame_completed_ = std::max(frame_current_, uint64_t(FramesInFlight())) - FramesInFlight();
     for (uint64_t frame = frame_completed_ + 1; frame < frame_current_; ++frame) {
-      if (closed_frame_submissions_[frame % kMaxFramesInFlight] > submission_completed_) {
+      if (closed_frame_submissions_[frame % FramesInFlight()] > submission_completed_) {
         break;
       }
       frame_completed_ = frame;
@@ -5658,7 +5796,19 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       uploads_begin_info.pInheritanceInfo = nullptr;
       if (dfn.vkBeginCommandBuffer(uploads_command_buffer.buffer, &uploads_begin_info) ==
           VK_SUCCESS) {
+        if (gpu_profile_current_) {
+          dfn.vkCmdResetQueryPool(uploads_command_buffer.buffer, gpu_profile_pool_,
+                                  gpu_profile_current_base_, 4096);
+          dfn.vkCmdWriteTimestamp(uploads_command_buffer.buffer,
+                                  VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu_profile_pool_,
+                                  gpu_profile_current_base_);
+        }
         shared_memory_->RecordDeferredUploads(uploads_command_buffer.buffer);
+        if (gpu_profile_current_) {
+          dfn.vkCmdWriteTimestamp(uploads_command_buffer.buffer,
+                                  VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu_profile_pool_,
+                                  gpu_profile_current_base_ + 1);
+        }
         uploads_recorded = dfn.vkEndCommandBuffer(uploads_command_buffer.buffer) == VK_SUCCESS;
       }
     }
@@ -5670,6 +5820,13 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
                               .count();
     }
     replay_open_ = false;
+    PendingGpuProfile this_profile = {};
+    if (gpu_profile_current_) {
+      this_profile.base_query = gpu_profile_current_base_;
+      this_profile.count = deferred_command_buffer_.profile_count();
+      this_profile.categories = deferred_command_buffer_.profile_categories();
+      deferred_command_buffer_.EndProfile();
+    }
     if (!uploads_recorded || replay_failed_) {
       REXGPU_ERROR("Failed to record a Vulkan command buffer");
       return false;
@@ -5719,9 +5876,11 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
         REXGPU_INFO(
             "submits: {} in 5 s, queue wait {:.2f} ms, vkQueueSubmit {:.2f} ms (averages); per "
             "second: waiting for the previous frame on the GPU {:.0f} ms, for the replay thread "
-            "{:.0f} ms",
+            "{:.0f} ms; frame completes {:.0f} ms after its last submit",
             submits, wait_ms / submits, submit_ms / submits, g_frame_fence_wait_ms / 5,
-            g_replay_wait_ms / 5);
+            g_replay_wait_ms / 5, g_fence_latency_n ? g_fence_latency_ms / g_fence_latency_n : 0.0);
+        g_fence_latency_ms = 0;
+        g_fence_latency_n = 0;
         g_frame_fence_wait_ms = g_replay_wait_ms = 0;
         wait_ms = submit_ms = 0;
         submits = 0;
@@ -5744,6 +5903,12 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       submissions_in_flight_semaphores_.emplace_back(submission_current, semaphore);
     }
     current_submission_wait_semaphores_.clear();
+    g_submit_times[submission_current % 64] = std::chrono::steady_clock::now();
+    if (gpu_profile_current_) {
+      this_profile.submission = submission_current;
+      gpu_profiles_pending_.push_back(std::move(this_profile));
+      gpu_profile_current_ = false;
+    }
     command_buffers_submitted_.emplace_back(submission_current, uploads_command_buffer);
     command_buffers_submitted_.emplace_back(submission_current, command_buffer);
     current_main_command_buffer_ = {};
@@ -5761,7 +5926,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
     }
     frame_open_ = false;
     // Submission already closed now, so minus 1.
-    closed_frame_submissions_[(frame_current_++) % kMaxFramesInFlight] = GetCurrentSubmission() - 1;
+    closed_frame_submissions_[(frame_current_++) % FramesInFlight()] = GetCurrentSubmission() - 1;
 
     if (cache_clear_requested_ && AwaitAllQueueOperationsCompletion()) {
       cache_clear_requested_ = false;

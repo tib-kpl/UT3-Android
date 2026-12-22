@@ -931,6 +931,8 @@ class Presenter {
   // connection as the next successful reconnection should be followed by a
   // repaint request anyway.
   std::atomic<bool> ui_thread_paint_requested_{false};
+  // Set when the guest has a new frame for the UI thread to present.
+  std::atomic<bool> guest_frame_paint_pending_{false};
 
   std::mutex guest_output_paint_config_mutex_;
   // UI thread: writable, guest output thread: read-only.

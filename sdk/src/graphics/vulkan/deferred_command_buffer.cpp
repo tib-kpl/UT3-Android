@@ -153,6 +153,55 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
   ExecuteStream(command_stream_, command_buffer);
 }
 
+uint8_t DeferredCommandBuffer::ProfileCategoryOf(Command command) {
+  switch (command) {
+    case Command::kVkDraw:
+    case Command::kVkDrawIndexed:
+      return kProfileDraw;
+    case Command::kVkDispatch:
+      return kProfileCompute;
+    case Command::kVkCopyBuffer:
+    case Command::kVkCopyBufferToImage:
+    case Command::kVkClearColorImage:
+    case Command::kVkClearAttachments:
+      return kProfileCopy;
+    case Command::kVkBeginRenderPass:
+    case Command::kVkBeginRendering:
+    case Command::kVkEndRenderPass:
+    case Command::kVkEndRendering:
+      return kProfilePass;
+    case Command::kVkPipelineBarrier:
+      return kProfileBarrier;
+    default:
+      return kProfileOther;
+  }
+}
+
+void DeferredCommandBuffer::ProfileStart(VkCommandBuffer command_buffer) const {
+  if (profile_pool_ == VK_NULL_HANDLE) {
+    return;
+  }
+  const ui::vulkan::VulkanDevice::Functions& dfn =
+      command_processor_.GetVulkanDevice()->functions();
+  dfn.vkCmdWriteTimestamp(command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profile_pool_,
+                          profile_first_query_);
+  profile_count_ = 1;
+  profile_category_ = kProfileOther;
+  profile_categories_.assign(1, kProfileOther);
+}
+
+void DeferredCommandBuffer::ProfileFinish(VkCommandBuffer command_buffer) const {
+  if (profile_pool_ == VK_NULL_HANDLE || profile_count_ >= profile_capacity_) {
+    return;
+  }
+  const ui::vulkan::VulkanDevice::Functions& dfn =
+      command_processor_.GetVulkanDevice()->functions();
+  dfn.vkCmdWriteTimestamp(command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profile_pool_,
+                          profile_first_query_ + profile_count_);
+  profile_categories_.push_back(profile_category_);
+  ++profile_count_;
+}
+
 void DeferredCommandBuffer::TakeStream(std::vector<uintmax_t>& out) {
   out.clear();
   std::swap(command_stream_, out);
@@ -175,6 +224,18 @@ void DeferredCommandBuffer::ExecuteStream(const std::vector<uintmax_t>& command_
     stream += kCommandHeaderSizeElements;
     stream_remaining -= kCommandHeaderSizeElements;
     ++command_counts[uint32_t(header.command)];
+    if (profile_pool_ != VK_NULL_HANDLE) {
+      const uint8_t category = ProfileCategoryOf(header.command);
+      if (category != kProfileOther && category != profile_category_) {
+        if (profile_count_ < profile_capacity_) {
+          dfn.vkCmdWriteTimestamp(command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                  profile_pool_, profile_first_query_ + profile_count_);
+          profile_categories_.push_back(profile_category_);
+          ++profile_count_;
+        }
+        profile_category_ = category;
+      }
+    }
 
     switch (header.command) {
       case Command::kVkBeginRenderPass: {

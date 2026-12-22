@@ -537,7 +537,9 @@ class VulkanCommandProcessor : public CommandProcessor {
   std::vector<VkFence> submissions_in_flight_fences_;
   std::deque<std::pair<uint64_t, VkSemaphore>> submissions_in_flight_semaphores_;
 
-  static constexpr uint32_t kMaxFramesInFlight = 3;
+  // Capacity; how many frames are really kept in flight is the cvar
+  // vulkan_frames_in_flight (see FramesInFlight in the .cpp).
+  static constexpr uint32_t kMaxFramesInFlight = 8;
   bool frame_open_ = false;
   // Tracks whether any draw in the current frame used an async placeholder
   // graphics pipeline and may have produced incomplete output.
@@ -587,6 +589,20 @@ class VulkanCommandProcessor : public CommandProcessor {
   bool replay_stop_ = false;
   bool replay_failed_ = false;
   bool replay_open_ = false;
+  // GPU time profiling (cvar gpu_profile): the timestamps of finished
+  // submissions are read back and summed per kind of command.
+  struct PendingGpuProfile {
+    uint64_t submission;
+    uint32_t base_query;
+    std::vector<uint8_t> categories;  // Of the interval ending at each main timestamp.
+    uint32_t count;                   // Main timestamps.
+  };
+  void ProcessGpuProfiles();
+  VkQueryPool gpu_profile_pool_ = VK_NULL_HANDLE;
+  std::deque<PendingGpuProfile> gpu_profiles_pending_;
+  uint32_t gpu_profile_next_ring_ = 0;
+  bool gpu_profile_current_ = false;
+  uint32_t gpu_profile_current_base_ = 0;
   CommandBuffer current_main_command_buffer_ = {};
   CommandBuffer current_uploads_command_buffer_ = {};
 

@@ -10,6 +10,8 @@
  */
 
 #include <algorithm>
+#include <thread>
+#include <chrono>
 #include <atomic>
 #include <cctype>
 #include <utility>
@@ -274,6 +276,15 @@ GuestOutputPaintConfig BuildGuestOutputPaintConfigFromCVar() {
 
 }  // namespace
 
+REXCVAR_DEFINE_BOOL(perf_skip_paint, false, "UI",
+                    "Perf experiment: do not paint or present anything.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_INT32(ui_only_paint_max_hz, 0, "UI",
+                     "Perf experiment: most repaints per second when only the UI asks for one "
+                     "(0 = no limit).")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 namespace rex {
 namespace ui {
 
@@ -446,8 +457,26 @@ void Presenter::PaintFromUIThread(bool force_paint) {
   // Reset ui_thread_paint_requested_ unconditionally also, regardless of
   // whether the UI needs to be drawn - the flag may be set to try reconnecting,
   // for example.
-  if (ui_thread_paint_requested_.exchange(false, std::memory_order_relaxed)) {
+  const bool guest_frame_paint = guest_frame_paint_pending_.exchange(false, std::memory_order_relaxed);
+  const bool explicit_paint_request = ui_thread_paint_requested_.exchange(false, std::memory_order_relaxed);
+  if (explicit_paint_request) {
     do_paint = true;
+  }
+  {
+    // Perf diagnostics of the Android port: why the UI thread paints.
+    static uint32_t paints = 0, by_ui = 0, by_request = 0, by_force = 0;
+    static auto window_start = std::chrono::steady_clock::now();
+    ++paints;
+    by_ui += draw_ui;
+    by_request += guest_frame_paint;
+    by_force += force_paint;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - window_start >= std::chrono::seconds(5)) {
+      REXLOG_INFO("ui thread paints in 5 s: {} (UI drawers present {}, new guest frame {}, forced {})",
+                  paints, by_ui, by_request, by_force);
+      paints = by_ui = by_request = by_force = 0;
+      window_start = now;
+    }
   }
   PaintResult paint_result = PaintResult::kNotPresented;
   bool request_repaint_at_tick = false;
@@ -483,7 +512,27 @@ void Presenter::PaintFromUIThread(bool force_paint) {
       // doesn't limit the frame rate.
       WaitForUITickFromUIThread();
 
-      paint_result = PaintAndPresent(draw_ui);
+      // Perf experiment of the Android port: a UI that asks for a repaint every
+      // frame (the touch controls) makes the UI thread present several times per
+      // guest frame, each present queued in the same GPU queue as the game's work.
+      // Paints with nothing new from the guest are spaced to ui_only_paint_max_hz.
+      if (const int32_t max_hz = REXCVAR_GET(ui_only_paint_max_hz);
+          max_hz > 0 && !force_paint && !guest_frame_paint && draw_ui) {
+        static std::chrono::steady_clock::time_point last_ui_only_paint;
+        const auto period = std::chrono::microseconds(1000000 / max_hz);
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_ui_only_paint < period) {
+          std::this_thread::sleep_for(period - (now - last_ui_only_paint));
+        }
+        last_ui_only_paint = std::chrono::steady_clock::now();
+      }
+
+      if (!REXCVAR_GET(perf_skip_paint)) {
+        paint_result = PaintAndPresent(draw_ui);
+      } else {
+        // Perf experiment: no presentation at all.
+        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+      }
       if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedOutdated) {
         // Request another PaintFromUIThread which will try to recover from the
         // outdated connection in the next frame (not immediately, so the
@@ -623,6 +672,7 @@ bool Presenter::RefreshGuestOutput(
         break;
       case PaintMode::kUIThreadOnRequest:
         // Only window paint requesting is accessible.
+        guest_frame_paint_pending_.store(true, std::memory_order_relaxed);
         RequestPaintOrConnectionRecoveryViaWindow(true);
         break;
       case PaintMode::kGuestOutputThreadImmediately:
