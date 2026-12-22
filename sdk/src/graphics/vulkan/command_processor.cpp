@@ -74,6 +74,12 @@ REXCVAR_DEFINE_BOOL(vulkan_poll_fences, false, "GPU/Vulkan",
                     "Wait for the GPU by polling its fences instead of one blocking wait.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(gpu_skip_unchanged_writes, true, "GPU/Vulkan",
+                    "Don't invalidate the constant buffers, texture bindings and vertex buffer "
+                    "residency when the guest writes constants or fetch constants with the value "
+                    "they already hold (most such writes in a frame are rewrites).")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(vulkan_stream_replay, false, "GPU/Vulkan",
                     "Replay the recorded commands into the driver on a thread of their own while "
                     "the guest keeps drawing, instead of all at the end of the submission.")
@@ -2192,6 +2198,12 @@ void VulkanCommandProcessor::ShutdownContext() {
 }
 
 void VulkanCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
+  if (index >= XE_GPU_REG_SHADER_CONSTANT_000_X && index <= XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5 &&
+      register_file_->values[index] == value && REXCVAR_GET(gpu_skip_unchanged_writes)) {
+    // Neither a constant buffer nor a binding changes (the range between the
+    // float constants and the fetch constants holds only constants).
+    return;
+  }
   CommandProcessor::WriteRegister(index, value);
 
   if (index >= XE_GPU_REG_SHADER_CONSTANT_000_X && index <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
@@ -2261,8 +2273,23 @@ void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
     return (usage_map[last_word] & last_mask) != 0;
   };
 
+  // Whether the values written differ from what the register file holds.
+  auto writes_change_registers = [&]() -> bool {
+    const uint32_t* current = register_file_->values + start_index;
+    for (uint32_t i = 0; i < num_registers; ++i) {
+      if (current[i] != rex::byte_swap(base[i])) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const bool skip_unchanged = REXCVAR_GET(gpu_skip_unchanged_writes);
+
   if (start_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
       end_index <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
+    if (skip_unchanged && !writes_change_registers()) {
+      return;
+    }
     memory::copy_and_swap(register_file_->values + start_index, base, num_registers);
     if (frame_open_) {
       uint32_t first_float_constant = (start_index - XE_GPU_REG_SHADER_CONSTANT_000_X) >> 2;
@@ -2299,6 +2326,9 @@ void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
 
   if (start_index >= XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 &&
       end_index <= XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5) {
+    if (skip_unchanged && !writes_change_registers()) {
+      return;
+    }
     memory::copy_and_swap(register_file_->values + start_index, base, num_registers);
     current_constant_buffers_up_to_date_ &=
         ~(UINT32_C(1) << SpirvShaderTranslator::kConstantBufferFetch);

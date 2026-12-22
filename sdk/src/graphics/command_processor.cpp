@@ -60,9 +60,13 @@ REXCVAR_DEFINE_INT32(framerate_limit_fallback, 0, "GPU",
                      "dropping. Returns to framerate_limit when there is headroom again. 0 = off.")
     .range(0, 1000);
 
-REXCVAR_DEFINE_BOOL(clear_memory_page_state, true, "GPU",
+// Off like in Xenia: the write watches catch what the CPU really changes, and
+// marking every page the GPU read as stale re-uploaded gigabytes per second
+// (15 -> 19.5 fps in Facing Worlds on the Odin 2 Portal).
+REXCVAR_DEFINE_BOOL(clear_memory_page_state, false, "GPU",
                     "Refresh page-valid state from GPU-written memory at frame end. "
-                    "Disable for minor CPU overhead reduction, but may break memory coherency.")
+                    "Off by default: it re-uploads every page the CPU wrote and the GPU read, "
+                    "each frame. Turn on only if the memory the GPU writes shows stale.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(occlusion_query_enable, true, "GPU", "Enable host occlusion query handling")
