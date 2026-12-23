@@ -15,12 +15,206 @@
 
 #include <rex/filesystem/devices/host_path_entry.h>
 
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <mutex>
+#include <unordered_map>
+
 REXCVAR_DEFINE_BOOL(allow_game_relative_writes, false, "Filesystem",
                     "Not useful to non-developers. Allows code to write to paths "
                     "relative to game://. Used for "
                     "generating test data to compare with original hardware.");
 
 namespace rex::filesystem {
+
+namespace {
+
+// The game's Coalesced.ini (an archive of its config files) with some of the
+// [SystemSettings] of Xe-UTEngine.ini replaced, from the KEY=VALUE lines of the
+// file named by UT3_QUALITY_FILE. It is built in memory when the game opens the
+// archive, so it works for a disc image as well as for a folder, and leaves the
+// game's own files alone. The archive is a BE u32 count (names + texts), then per
+// file: BE u32 name length, name, BE u32 text length, text.
+uint32_t ReadBE32(const uint8_t* p) {
+  return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
+}
+
+void AppendBE32(std::vector<uint8_t>& out, uint32_t v) {
+  out.push_back(uint8_t(v >> 24));
+  out.push_back(uint8_t(v >> 16));
+  out.push_back(uint8_t(v >> 8));
+  out.push_back(uint8_t(v));
+}
+
+bool EndsWith(const std::string& s, const char* suffix) {
+  size_t n = std::strlen(suffix);
+  return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
+std::vector<std::pair<std::string, std::string>> LoadQualityEdits() {
+  std::vector<std::pair<std::string, std::string>> edits;
+  const char* path = std::getenv("UT3_QUALITY_FILE");
+  if (!path || !path[0]) {
+    return edits;
+  }
+  std::ifstream in(path);
+  std::string line;
+  while (std::getline(in, line)) {
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
+      line.pop_back();
+    }
+    auto eq = line.find('=');
+    if (eq == std::string::npos || eq == 0 || line[0] == '#') {
+      continue;
+    }
+    edits.emplace_back(line.substr(0, eq), line.substr(eq + 1));
+  }
+  return edits;
+}
+
+bool PatchCoalesced(const std::vector<uint8_t>& in, std::vector<uint8_t>& out,
+                    const std::vector<std::pair<std::string, std::string>>& edits) {
+  if (in.size() < 4) {
+    return false;
+  }
+  const uint32_t count = ReadBE32(in.data());
+  size_t o = 4;
+  AppendBE32(out, count);
+  bool patched = false;
+  for (uint32_t i = 0; i < count / 2; ++i) {
+    if (o + 4 > in.size()) {
+      return false;
+    }
+    const uint32_t name_len = ReadBE32(&in[o]);
+    if (o + 8 + name_len > in.size()) {
+      return false;
+    }
+    std::string name(reinterpret_cast<const char*>(&in[o + 4]), name_len);
+    const uint32_t text_len = ReadBE32(&in[o + 4 + name_len]);
+    const size_t text_at = o + 8 + name_len;
+    if (text_at + text_len > in.size()) {
+      return false;
+    }
+    std::string text(reinterpret_cast<const char*>(&in[text_at]), text_len);
+    if (EndsWith(name.substr(0, name.find('\0')), "Xe-UTEngine.ini")) {
+      size_t section = text.find("[SystemSettings]");
+      if (section != std::string::npos) {
+        for (const auto& [key, value] : edits) {
+          size_t at = text.find("\n" + key + "=", section);
+          if (at == std::string::npos) {
+            continue;
+          }
+          size_t begin = at + 1 + key.size() + 1;
+          size_t end = text.find('\n', begin);
+          if (end == std::string::npos) {
+            continue;
+          }
+          size_t value_end = end;
+          if (value_end > begin && text[value_end - 1] == '\r') {
+            --value_end;
+          }
+          text.replace(begin, value_end - begin, value);
+          patched = true;
+        }
+      }
+    }
+    out.insert(out.end(), in.begin() + o, in.begin() + o + 4 + name_len);
+    AppendBE32(out, uint32_t(text.size()));
+    out.insert(out.end(), text.begin(), text.end());
+    o = text_at + text_len;
+  }
+  out.insert(out.end(), in.begin() + o, in.end());
+  return patched;
+}
+
+class MemoryFile : public File {
+ public:
+  MemoryFile(uint32_t access, Entry* entry, const std::vector<uint8_t>* data)
+      : File(access, entry), data_(data) {}
+  void Destroy() override { delete this; }
+  X_STATUS ReadSync(std::span<uint8_t> buffer, size_t offset, size_t* out_bytes_read) override {
+    if (offset >= data_->size()) {
+      *out_bytes_read = 0;
+      return X_STATUS_END_OF_FILE;
+    }
+    size_t n = std::min(buffer.size(), data_->size() - offset);
+    std::memcpy(buffer.data(), data_->data() + offset, n);
+    *out_bytes_read = n;
+    return X_STATUS_SUCCESS;
+  }
+  X_STATUS WriteSync(std::span<const uint8_t>, size_t, size_t*) override {
+    return X_STATUS_ACCESS_DENIED;
+  }
+
+ private:
+  const std::vector<uint8_t>* data_;
+};
+
+class MemoryEntry : public Entry {
+ public:
+  MemoryEntry(const Entry& original, std::vector<uint8_t> data)
+      : Entry(original.device(), original.parent(), original.path()), data_(std::move(data)) {
+    attributes_ = original.attributes();
+    size_ = data_.size();
+    allocation_size_ = (data_.size() + 2047) & ~size_t(2047);
+    create_timestamp_ = original.create_timestamp();
+    access_timestamp_ = original.access_timestamp();
+    write_timestamp_ = original.write_timestamp();
+  }
+  X_STATUS Open(uint32_t desired_access, File** out_file) override {
+    *out_file = new MemoryFile(desired_access, this, &data_);
+    return X_STATUS_SUCCESS;
+  }
+
+ private:
+  std::vector<uint8_t> data_;
+};
+
+// The entry to read instead of `entry`, or nullptr to read the game's own.
+Entry* QualityOverride(Entry* entry) {
+  static std::mutex lock;
+  static std::unordered_map<Entry*, std::unique_ptr<MemoryEntry>> cache;
+  static const auto edits = LoadQualityEdits();
+  if (edits.empty() || entry->attributes() & kFileAttributeDirectory) {
+    return nullptr;
+  }
+  std::string name = entry->name();
+  for (auto& c : name) {
+    c = char(std::tolower(static_cast<unsigned char>(c)));
+  }
+  if (name != "coalesced.ini") {
+    return nullptr;
+  }
+  std::lock_guard<std::mutex> guard(lock);
+  auto it = cache.find(entry);
+  if (it != cache.end()) {
+    return it->second.get();
+  }
+  std::unique_ptr<MemoryEntry> result;
+  File* file = nullptr;
+  if (XSUCCEEDED(entry->Open(FileAccess::kGenericRead | FileAccess::kFileReadData, &file))) {
+    std::vector<uint8_t> original(entry->size());
+    size_t read = 0;
+    X_STATUS status = file->ReadSync(original, 0, &read);
+    file->Destroy();
+    std::vector<uint8_t> patched;
+    if (XSUCCEEDED(status) && read == original.size() && PatchCoalesced(original, patched, edits)) {
+      REXFS_INFO("Quality settings applied to {} ({} edits)", entry->path(), edits.size());
+      result = std::make_unique<MemoryEntry>(*entry, std::move(patched));
+    } else {
+      REXFS_WARN("Quality settings not applied to {} (read {} of {})", entry->path(), read,
+                 original.size());
+    }
+  }
+  Entry* out = result.get();
+  cache.emplace(entry, std::move(result));
+  return out;
+}
+
+}  // namespace
 
 VirtualFileSystem::VirtualFileSystem() {}
 
@@ -322,6 +516,12 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
     entry = CreatePath(path, !is_directory ? kFileAttributeNormal : kFileAttributeDirectory);
     if (!entry) {
       return X_STATUS_ACCESS_DENIED;
+    }
+  }
+
+  if (!wants_write && !created) {
+    if (Entry* replacement = QualityOverride(entry)) {
+      entry = replacement;
     }
   }
 

@@ -108,8 +108,13 @@ def main():
     link = [tool(build_tools / "aapt2"), "link", "-o", base, "-I", android_jar,
             "--manifest", HERE / "AndroidManifest.xml", "--min-sdk-version", "28",
             "--target-sdk-version", "34", "--auto-add-overlay"]
-    if args.version_name:
-        link += ["--version-name", args.version_name]
+    # The manifest carries no version: aapt2 only injects one where none is written.
+    version_name = args.version_name or "0.1"
+    link += ["--version-name", version_name]
+    # 0.6.4 -> 604, so each release is an upgrade for Android and for update checkers.
+    parts = (version_name.split("-")[0].split(".") + ["0", "0"])[:3]
+    if all(x.isdigit() for x in parts):
+        link += ["--version-code", str(int(parts[0]) * 10000 + int(parts[1]) * 100 + int(parts[2]))]
     link += [str(p) for p in sorted(compiled.glob("*.flat"))]
     run(link)
 

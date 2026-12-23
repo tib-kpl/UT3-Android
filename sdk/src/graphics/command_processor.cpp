@@ -60,13 +60,14 @@ REXCVAR_DEFINE_INT32(framerate_limit_fallback, 0, "GPU",
                      "dropping. Returns to framerate_limit when there is headroom again. 0 = off.")
     .range(0, 1000);
 
-// Off like in Xenia: the write watches catch what the CPU really changes, and
-// marking every page the GPU read as stale re-uploaded gigabytes per second
-// (15 -> 19.5 fps in Facing Worlds on the Odin 2 Portal).
-REXCVAR_DEFINE_BOOL(clear_memory_page_state, false, "GPU",
+// Off is faster (15 -> 19.5 fps in Facing Worlds on the Odin 2 Portal: the pages
+// the GPU read are no longer re-uploaded each frame) but it leaves stale data on
+// screen: on the AYN Thor (Qualcomm driver) the sky is black and the textures are
+// garbled while moving. Kept on until the stale pages are found.
+REXCVAR_DEFINE_BOOL(clear_memory_page_state, true, "GPU",
                     "Refresh page-valid state from GPU-written memory at frame end. "
-                    "Off by default: it re-uploads every page the CPU wrote and the GPU read, "
-                    "each frame. Turn on only if the memory the GPU writes shows stale.")
+                    "On is correct; off re-uploads less but shows stale textures and sky "
+                    "on some GPUs.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(occlusion_query_enable, true, "GPU", "Enable host occlusion query handling")

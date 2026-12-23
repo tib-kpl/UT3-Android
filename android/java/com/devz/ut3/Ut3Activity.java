@@ -94,6 +94,15 @@ public class Ut3Activity extends SDLActivity implements Ut3SettingsPanel.Host {
             }
         } catch (Exception ignored) {
         }
+        // Quality preset: files/quality.txt (KEY=VALUE lines of the game's [SystemSettings]) is
+        // applied by the native file system when the game reads its Coalesced.ini.
+        try {
+            java.io.File quality = new java.io.File(getExternalFilesDir(null), "quality.txt");
+            if (quality.isFile() && quality.length() > 0) {
+                Os.setenv("UT3_QUALITY_FILE", quality.getAbsolutePath(), true);
+            }
+        } catch (Exception ignored) {
+        }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         super.onCreate(savedInstanceState);
 
