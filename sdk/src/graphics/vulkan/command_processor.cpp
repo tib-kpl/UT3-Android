@@ -2228,10 +2228,11 @@ void VulkanCommandProcessor::ShutdownContext() {
 }
 
 void VulkanCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
-  if (index >= XE_GPU_REG_SHADER_CONSTANT_000_X && index <= XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5 &&
+  // Only the float constants: a rewrite of an identical fetch constant must still
+  // revalidate the texture / vertex buffer it points at, the memory behind it can
+  // have changed (skipping it left black sky and scenery after a camera move).
+  if (index >= XE_GPU_REG_SHADER_CONSTANT_000_X && index <= XE_GPU_REG_SHADER_CONSTANT_511_W &&
       register_file_->values[index] == value && REXCVAR_GET(gpu_skip_unchanged_writes)) {
-    // Neither a constant buffer nor a binding changes (the range between the
-    // float constants and the fetch constants holds only constants).
     return;
   }
   CommandProcessor::WriteRegister(index, value);
@@ -2356,9 +2357,6 @@ void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
 
   if (start_index >= XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 &&
       end_index <= XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5) {
-    if (skip_unchanged && !writes_change_registers()) {
-      return;
-    }
     memory::copy_and_swap(register_file_->values + start_index, base, num_registers);
     current_constant_buffers_up_to_date_ &=
         ~(UINT32_C(1) << SpirvShaderTranslator::kConstantBufferFetch);
