@@ -42,6 +42,9 @@ public class Ut3Activity extends SDLActivity implements Ut3SettingsPanel.Host {
     /** Rate the game's frames are being presented at, measured by the GPU plugin (librexgpu-xenos). */
     static native float nativeGetFps();
 
+    /** On-screen gamepad mode (0 auto, 1 always, 2 never), applied to the running game at once. */
+    static native void nativeSetTouchMode(int mode);
+
     @Override
     protected String[] getLibraries() {
         // The runtime holds SDL (and its JNI entry points) statically, so it is
@@ -75,6 +78,21 @@ public class Ut3Activity extends SDLActivity implements Ut3SettingsPanel.Host {
                 Os.setenv("UT3_VK_TMP_DIR", tmp.getAbsolutePath() + "/", true);
             } catch (Exception ignored) {
             }
+        }
+        // Driver tuning for testing: files/env.txt holds KEY=VALUE lines (for example
+        // TU_DEBUG=sysmem for a Turnip driver), set before the renderer starts.
+        try {
+            java.io.File envFile = new java.io.File(getExternalFilesDir(null), "env.txt");
+            if (envFile.isFile()) {
+                for (String line : new String(java.nio.file.Files.readAllBytes(envFile.toPath()),
+                        java.nio.charset.StandardCharsets.UTF_8).split("\n")) {
+                    int eq = line.indexOf('=');
+                    if (eq > 0 && !line.startsWith("#")) {
+                        Os.setenv(line.substring(0, eq).trim(), line.substring(eq + 1).trim(), true);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
         }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         super.onCreate(savedInstanceState);

@@ -1932,4 +1932,14 @@ extern "C" __attribute__((visibility("default"))) float Java_com_devz_ut3_Ut3Act
     void* /*env*/, void* /*clazz*/) {
   return rex::graphics::g_swap_fps.load(std::memory_order_relaxed);
 }
+
+// Ut3Activity.nativeSetTouchMode(int): the on-screen gamepad mode from the
+// settings menu (0 auto, 1 on, 2 off), applied at once instead of at the next start.
+extern "C" __attribute__((visibility("default"))) void Java_com_devz_ut3_Ut3Activity_nativeSetTouchMode(
+    void* /*env*/, void* /*clazz*/, int mode) {
+  static const char* const kModes[] = {"auto", "on", "off"};
+  if (mode >= 0 && mode < 3) {
+    rex::cvar::SetFlagByName("touch_controls", kModes[mode]);
+  }
+}
 #endif

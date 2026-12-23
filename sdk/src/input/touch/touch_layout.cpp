@@ -20,7 +20,8 @@
 REXCVAR_DEFINE_STRING(touch_controls, "auto", "Input/Touch",
                       "On-screen gamepad on touch screens: auto = shown while no controller is "
                       "connected, on = always shown, off = never shown.")
-    .allowed({"auto", "on", "off"});
+    .allowed({"auto", "on", "off"})
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(touch_haptics, true, "Input/Touch",
                     "Play a haptic tap when an on-screen button or the D-pad is pressed.");

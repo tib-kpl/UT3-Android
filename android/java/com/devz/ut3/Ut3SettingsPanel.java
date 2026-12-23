@@ -166,14 +166,18 @@ final class Ut3SettingsPanel extends ContextWrapper {
     private void controls() {
         menu.section(text("Manette tactile", "On-screen gamepad"));
         menu.choice(text("Affichage", "Display"),
-                new String[]{text("Auto (sans manette)", "Auto (no controller)"), text("Toujours", "Always"), text("Jamais", "Never")},
+                new String[]{"Auto", text("Toujours", "Always"), text("Jamais", "Never")},
                 touch, 0, index -> {
                     touch = index;
                     Ut3Config.set(this, "touch_controls", "\"" + TOUCH[index] + "\"");
-                    needsRestart = true;
+                    try {
+                        Ut3Activity.nativeSetTouchMode(index);  // Applies at once.
+                    } catch (Throwable t) {
+                        needsRestart = true;  // The game is not running (launcher).
+                    }
                 });
-        menu.note(text("Select + Start ouvre ce menu a la manette ; le rouage n'apparait qu'en mode tactile sans manette. Prend effet apres relance.",
-                "Select + Start opens this menu with a controller; the gear icon only shows in touch mode without a controller. Applies after a restart."));
+        menu.note(text("Auto : la manette tactile se cache quand vous appuyez sur un bouton de manette et revient au toucher. Select + Start ouvre ce menu a la manette ; le rouage n'apparait qu'en mode tactile sans manette.",
+                "Auto: the on-screen gamepad hides when you press a controller button and returns when you touch the screen. Select + Start opens this menu with a controller; the gear icon only shows in touch mode without a controller."));
         restartButton();
     }
 
