@@ -15,8 +15,6 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
-#include <map>
-#include <mutex>
 #include <string>
 
 #include <cstdlib>
@@ -243,84 +241,6 @@ static PageAccess PermsToPageAccess(const char perms[5]) {
   return w ? PageAccess::kReadWrite : PageAccess::kReadOnly;
 }
 
-// What Protect() last set, as runs of pages. Reading /proc/self/maps for every
-// protection query is what made the guest's write watches cost most of a frame
-// on Android: the access violation handler asks for the page's protection on
-// every watched write, and the process has thousands of mappings. Everything
-// here changes protections through this file, so a recorded run is current; a
-// page that is not recorded (never protected here) falls back to /proc/self/maps.
-struct ProtectionRuns {
-  struct Run {
-    uintptr_t end;
-    PageAccess access;
-  };
-  std::mutex mutex;
-  std::map<uintptr_t, Run> runs;  // start -> run, not overlapping
-
-  // Removes [begin, end) from the runs, keeping the parts outside it.
-  void ForgetLocked(uintptr_t begin, uintptr_t end) {
-    auto it = runs.lower_bound(begin);
-    if (it != runs.begin()) {
-      auto prev = std::prev(it);
-      if (prev->second.end > begin) {
-        const Run tail = prev->second;
-        prev->second.end = begin;
-        if (tail.end > end) {
-          runs[end] = Run{tail.end, tail.access};
-          return;
-        }
-      }
-    }
-    while (it != runs.end() && it->first < end) {
-      if (it->second.end > end) {
-        const Run tail = it->second;
-        runs.erase(it);
-        runs[end] = Run{tail.end, tail.access};
-        return;
-      }
-      it = runs.erase(it);
-    }
-  }
-
-  void Forget(const void* base, size_t length) {
-    if (!length)
-      return;
-    const uintptr_t begin = reinterpret_cast<uintptr_t>(base);
-    std::lock_guard<std::mutex> lock(mutex);
-    ForgetLocked(begin, begin + length);
-  }
-
-  void Record(const void* base, size_t length, PageAccess access) {
-    if (!length)
-      return;
-    const uintptr_t begin = reinterpret_cast<uintptr_t>(base);
-    const uintptr_t page = static_cast<uintptr_t>(getpagesize());
-    const uintptr_t end = (begin + length + page - 1) & ~(page - 1);
-    std::lock_guard<std::mutex> lock(mutex);
-    ForgetLocked(begin, end);
-    runs[begin] = Run{end, access};
-  }
-
-  bool Lookup(const void* address, uintptr_t& end_out, PageAccess& access_out) {
-    const uintptr_t addr = reinterpret_cast<uintptr_t>(address);
-    std::lock_guard<std::mutex> lock(mutex);
-    auto it = runs.upper_bound(addr);
-    if (it == runs.begin())
-      return false;
-    --it;
-    if (addr >= it->second.end)
-      return false;
-    end_out = it->second.end;
-    access_out = it->second.access;
-    return true;
-  }
-};
-
-static ProtectionRuns& Protections() {
-  static ProtectionRuns* runs = new ProtectionRuns();  // never destroyed: faults can come at exit
-  return *runs;
-}
-
 }  // namespace
 #endif  // REX_PLATFORM_LINUX
 
@@ -383,9 +303,6 @@ void* AllocFixed(void* base_address, size_t length, AllocationType allocation_ty
 
   void* result = mmap(base_address, length, prot_initial, flags, -1, 0);
   if (result != MAP_FAILED) {
-#if REX_PLATFORM_LINUX
-    Protections().Forget(result, length);
-#endif
     return result;
   }
 #if defined(MAP_FIXED_NOREPLACE) && REX_PLATFORM_LINUX
@@ -394,12 +311,11 @@ void* AllocFixed(void* base_address, size_t length, AllocationType allocation_ty
   if (errno == EEXIST && base_address &&
       (allocation_type == AllocationType::kCommit ||
        allocation_type == AllocationType::kReserveCommit)) {
-    // mprotect fails with ENOMEM when the range has a gap, so it checks that the
-    // whole range is mapped by itself. (Reading /proc/self/maps for that, as this
-    // used to, cost most of the game thread's time on Android: the guest commits
-    // memory all the time and the process has thousands of mappings.)
+    // mprotect fails with ENOMEM when the range has a gap, so it checks that the whole
+    // range is mapped by itself. Reading /proc/self/maps for that (as this used to) cost most
+    // of the game thread's time on Android: the guest commits memory all the time and the
+    // process has thousands of mappings.
     if (mprotect(base_address, length, static_cast<int>(prot_requested)) == 0) {
-      Protections().Forget(base_address, length);
       return base_address;
     }
   }
@@ -411,9 +327,6 @@ void* AllocFixed(void* base_address, size_t length, AllocationType allocation_ty
 bool DeallocFixed(void* base_address, size_t length, DeallocationType deallocation_type) {
   switch (deallocation_type) {
     case DeallocationType::kDecommit: {
-#if REX_PLATFORM_LINUX
-      Protections().Forget(base_address, length);
-#endif
       // Decommit: remove access first, then release physical pages
       if (mprotect(base_address, length, PROT_NONE) != 0) {
         return false;
@@ -424,9 +337,6 @@ bool DeallocFixed(void* base_address, size_t length, DeallocationType deallocati
       return true;
     }
     case DeallocationType::kRelease: {
-#if REX_PLATFORM_LINUX
-      Protections().Forget(base_address, length);
-#endif
       return munmap(base_address, length) == 0;
     }
     default:
@@ -455,10 +365,8 @@ bool Protect(void* base_address, size_t length, PageAccess access, PageAccess* o
   //             atomic in a mutli-threaded process either, but it's something to be aware of.
   // Query old access before changing, if the caller needs it
   if (out_old_access) {
-    uintptr_t run_end;
     LinuxMapEntry e;
-    if (Protections().Lookup(base_address, run_end, *out_old_access)) {
-    } else if (FindEntryForAddress(base_address, e)) {
+    if (FindEntryForAddress(base_address, e)) {
       *out_old_access = PermsToPageAccess(e.perms);
     }
   }
@@ -470,13 +378,6 @@ bool Protect(void* base_address, size_t length, PageAccess access, PageAccess* o
     REXSYS_ERROR("mprotect({}, 0x{:X}, {}) failed: {} ({})", base_address, length, prot,
                  strerror(errno), errno);
   }
-#if REX_PLATFORM_LINUX
-  if (ret == 0) {
-    Protections().Record(base_address, length, access);
-  } else {
-    Protections().Forget(base_address, length);
-  }
-#endif
   return ret == 0;
 }
 
@@ -538,12 +439,6 @@ bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {
 #else
   access_out = PageAccess::kNoAccess;
   length = 0;
-
-  uintptr_t run_end;
-  if (Protections().Lookup(base_address, run_end, access_out)) {
-    length = static_cast<size_t>(run_end - reinterpret_cast<uintptr_t>(base_address));
-    return true;
-  }
 
   LinuxMapEntry e;
   if (!FindEntryForAddress(base_address, e)) {
@@ -686,16 +581,10 @@ void* MapFileView(FileMappingHandle handle, void* base_address, size_t length, P
     return nullptr;
   }
 
-#if REX_PLATFORM_LINUX
-  Protections().Forget(result, length);
-#endif
   return result;
 }
 
 bool UnmapFileView(FileMappingHandle handle, void* base_address, size_t length) {
-#if REX_PLATFORM_LINUX
-  Protections().Forget(base_address, length);
-#endif
   return munmap(base_address, length) == 0;
 }
 
